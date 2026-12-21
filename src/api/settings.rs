@@ -1,0 +1,347 @@
+//! Account, Git connections, protection and server settings.
+use super::*;
+use crate::{certs, git, net, shield};
+use axum::{
+    Extension,
+    extract::{Path, Query},
+    response::Redirect,
+    routing::{delete, put},
+};
+
+pub fn routes() -> Router<Arc<Ctx>> {
+    Router::new()
+        .route("/api/account/password", post(password))
+        .route("/api/account/totp", post(totp_start).put(totp_enable).delete(totp_disable))
+        .route("/api/projects", post(project_create))
+        .route("/api/projects/{id}", put(project_rename).delete(project_delete))
+        .route("/api/git", get(git_list).post(git_token))
+        .route("/api/git/{id}", delete(git_delete))
+        .route("/api/git/{id}/repos", get(repos))
+        .route("/api/git/branches", post(branches))
+        .route("/api/git/github", post(github_manifest))
+        .route("/api/git/github/callback", get(github_callback))
+        .route("/api/shield", get(shield_get).put(shield_put))
+        .route("/api/shield/bans/{ip}", delete(unban))
+        .route("/api/server", get(server).put(server_put))
+        .route("/api/audit", get(audit_list))
+}
+
+#[derive(Deserialize)]
+struct Password {
+    current: String,
+    new: String,
+}
+async fn confirm_password(ctx: &Ctx, user: &User, given: String) -> Result<(), ApiError> {
+    if given.len() > 200 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "that password is too long".into()));
+    }
+    let id = user.id.clone();
+    let hash: String = ctx
+        .db
+        .read(move |c| Ok(c.query_row("SELECT password_hash FROM users WHERE id=?", [id], |r| r.get(0))?))
+        .await?;
+    let _slot = ctx.hashing.acquire().await.context("shutting down")?;
+    let good = tokio::task::spawn_blocking(move || auth::verify_password(&given, &hash))
+        .await
+        .context("password check failed")?;
+    if !good {
+        return Err(ApiError(StatusCode::FORBIDDEN, "your current password is not right".into()));
+    }
+    Ok(())
+}
+async fn password(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, headers: HeaderMap, Json(b): Json<Password>) -> Out {
+    check_password(&b.new)?;
+    confirm_password(&ctx, &u, b.current).await?;
+    let hash = auth::hash_password(&b.new)?;
+    let (id, keep) = (u.id.clone(), crypto::sha256_hex(cookie(&headers).unwrap_or_default()));
+    ctx.db
+        .write(move |c| {
+            c.execute("UPDATE users SET password_hash=? WHERE id=?", params![hash, id])?;
+            c.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", params![id, keep])?;
+            Ok(())
+        })
+        .await?;
+    audit(&ctx, &u, &v, "changed password", "").await?;
+    ok()
+}
+
+async fn totp_start(State(ctx): Cx, Viewer(u): Viewer) -> Out {
+    if u.totp {
+        return Err(ApiError(StatusCode::CONFLICT, "two-factor login is already on".into()));
+    }
+    let secret = auth::new_totp_secret();
+    let url = format!("otpauth://totp/hosty:{}?secret={secret}&issuer=hosty", u.email.replace(['?', '&', '#', '%'], ""));
+    let svg = qrcode::QrCode::new(url.as_bytes())
+        .context("cannot draw the code")?
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(200, 200)
+        .build();
+    // The browser returns the secret when it confirms the first code.
+    let sealed = ctx.crypto.encrypt(&format!("totp-new:{}", u.id), &secret);
+    Ok(Json(json!({"secret": secret, "svg": svg, "sealed": sealed})))
+}
+#[derive(Deserialize)]
+struct TotpEnable {
+    sealed: String,
+    code: String,
+}
+async fn totp_enable(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, Json(b): Json<TotpEnable>) -> Out {
+    let secret = ctx.crypto.decrypt(&format!("totp-new:{}", u.id), &b.sealed)?;
+    let step = auth::verify_totp(&secret, &b.code, 0).context("that code is not right")?;
+    let (id, s) = (u.id.clone(), ctx.crypto.encrypt(&format!("totp:{}", u.id), &secret));
+    ctx.db
+        .write(move |c| {
+            c.execute("UPDATE users SET totp_secret=?,totp_last_step=? WHERE id=?", params![s, step, id])?;
+            Ok(())
+        })
+        .await?;
+    audit(&ctx, &u, &v, "turned on two-factor login", "").await?;
+    ok()
+}
+#[derive(Deserialize)]
+struct Confirm {
+    password: String,
+}
+async fn totp_disable(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, Json(b): Json<Confirm>) -> Out {
+    confirm_password(&ctx, &u, b.password).await?;
+    let id = u.id.clone();
+    ctx.db
+        .write(move |c| {
+            c.execute("UPDATE users SET totp_secret=NULL WHERE id=?", [id])?;
+            Ok(())
+        })
+        .await?;
+    audit(&ctx, &u, &v, "turned off two-factor login", "").await?;
+    ok()
+}
+
+// --- Projects ---
+
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+pub fn check_name(n: &str) -> Result<String> {
+    let n = n.trim();
+    ensure!(!n.is_empty() && n.chars().count() <= 60 && !n.chars().any(char::is_control), "enter a name of up to 60 characters");
+    Ok(n.into())
+}
+async fn project_create(State(ctx): Cx, Admin(_): Admin, Json(b): Json<Name>) -> Out {
+    let name = check_name(&b.name)?;
+    let id = crypto::id();
+    let i = id.clone();
+    ctx.db
+        .write(move |c| {
+            c.execute("INSERT INTO projects VALUES (?,?,?)", params![i, name, now()])?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"id": id})))
+}
+async fn project_rename(State(ctx): Cx, Admin(_): Admin, Path(id): Path<String>, Json(b): Json<Name>) -> Out {
+    let name = check_name(&b.name)?;
+    ctx.db
+        .write(move |c| {
+            c.execute("UPDATE projects SET name=? WHERE id=?", params![name, id])?;
+            Ok(())
+        })
+        .await?;
+    ok()
+}
+async fn project_delete(State(ctx): Cx, Admin(_): Admin, Path(id): Path<String>) -> Out {
+    ctx.db
+        .write(move |c| {
+            let n: i64 = c.query_row("SELECT count(*) FROM apps WHERE project_id=?", [&id], |r| r.get(0))?;
+            ensure!(n == 0, "delete the project's apps first");
+            c.execute("DELETE FROM projects WHERE id=?", [id])?;
+            Ok(())
+        })
+        .await?;
+    ok()
+}
+
+// --- Git connections ---
+
+async fn git_list(State(ctx): Cx, _: Viewer) -> Out {
+    let v = ctx
+        .db
+        .read(|c| {
+            db::rows(c, "SELECT id,kind,name,host FROM git_sources ORDER BY created_at", [], |r| {
+                Ok(json!({"id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "host": r.get::<_, String>(3)?}))
+            })
+        })
+        .await?;
+    Ok(Json(json!(v)))
+}
+#[derive(Deserialize)]
+struct NewToken {
+    name: String,
+    host: String,
+    #[serde(default)]
+    username: String,
+    token: String,
+}
+async fn git_token(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(b): Json<NewToken>) -> Out {
+    let name = check_name(&b.name)?;
+    let host = net::clean_host(b.host.trim().trim_start_matches("https://").trim_end_matches('/')).context("enter the Git server's name, such as gitlab.com")?;
+    let token = b.token.trim().to_owned();
+    if token.is_empty() || token.chars().chain(b.username.chars()).any(char::is_control) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "enter an access token".into()));
+    }
+    let id = crypto::id();
+    let data = serde_json::to_string(&git::TokenSource { username: b.username.trim().into(), token }).context("invalid token")?;
+    let data = ctx.crypto.encrypt(&format!("git:{id}"), &data);
+    let (i, n) = (id.clone(), name.clone());
+    ctx.db
+        .write(move |c| {
+            c.execute("INSERT INTO git_sources VALUES (?,'token',?,?,?,?)", params![i, n, host, data, now()])?;
+            Ok(())
+        })
+        .await?;
+    audit(&ctx, &u, &v, "added Git connection", &name).await?;
+    Ok(Json(json!({"id": id})))
+}
+async fn git_delete(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(id): Path<String>) -> Out {
+    let i = id.clone();
+    ctx.db
+        .write(move |c| {
+            c.execute("DELETE FROM git_sources WHERE id=?", [i])?;
+            Ok(())
+        })
+        .await?;
+    audit(&ctx, &u, &v, "removed Git connection", &id).await?;
+    ok()
+}
+async fn repos(State(ctx): Cx, _: Deployer, Path(id): Path<String>) -> Out {
+    Ok(Json(json!(git::repositories(&ctx, &id).await?)))
+}
+#[derive(Deserialize)]
+struct Branches {
+    url: String,
+    source_id: Option<String>,
+}
+async fn branches(State(ctx): Cx, _: Deployer, Json(b): Json<Branches>) -> Out {
+    let url = git::check_url(&b.url)?;
+    let login = git::login(&ctx, b.source_id.as_deref(), &url).await?;
+    Ok(Json(json!(git::branches(&url, login.as_ref()).await?)))
+}
+
+/// The browser posts this description to GitHub, which creates the app and
+/// sends the owner back to the callback below.
+#[derive(Deserialize)]
+struct Origin {
+    origin: String,
+}
+async fn github_manifest(State(ctx): Cx, Admin(u): Admin, Json(b): Json<Origin>) -> Out {
+    let o = url::Url::parse(&b.origin).context("unexpected address")?.origin().ascii_serialization();
+    let panel = ctx.db.setting("panel_domain").await?.filter(|p| ctx.certs.has(p));
+    let hooks = panel.map_or_else(|| format!("http://{}", ctx.cfg.public_ip), |p| format!("https://{p}"));
+    let state = ctx.crypto.encrypt("github-state", &format!("{}:{}", u.id, now()));
+    Ok(Json(json!({
+        "state": state,
+        "manifest": {
+            "name": format!("hosty-{}", &crypto::id()[..6]),
+            "url": o,
+            "hook_attributes": {"url": format!("{hooks}/api/hooks/github"), "active": true},
+            "redirect_url": format!("{o}/api/git/github/callback"),
+            "setup_url": format!("{o}/settings/git"),
+            "public": false,
+            "default_permissions": {"contents": "read", "metadata": "read"},
+            "default_events": ["push"],
+        }
+    })))
+}
+#[derive(Deserialize)]
+struct Callback {
+    code: String,
+    state: String,
+}
+async fn github_callback(State(ctx): Cx, Admin(u): Admin, Query(q): Query<Callback>) -> Result<Redirect, ApiError> {
+    let s = ctx.crypto.decrypt("github-state", &q.state).context("this link is not valid, start again")?;
+    let (id, at) = s.split_once(':').context("this link is not valid")?;
+    if id != u.id || now() - at.parse::<i64>().unwrap_or(0) > 3600 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "this link has expired, start again".into()));
+    }
+    Ok(Redirect::to(&git::finish_github_app(&ctx, &q.code).await?))
+}
+
+// --- Protection ---
+
+async fn shield_get(State(ctx): Cx, _: Viewer) -> Out {
+    use std::sync::atomic::Ordering::Relaxed;
+    let lists: shield::Lists = match ctx.db.setting("shield_lists").await? {
+        Some(s) => serde_json::from_str(&s).context("stored lists are damaged")?,
+        None => Default::default(),
+    };
+    Ok(Json(json!({
+        "lists": lists,
+        "bans": ctx.shield.bans(),
+        "limited": ctx.shield.limited.load(Relaxed),
+        "blocked": ctx.shield.blocked.load(Relaxed),
+    })))
+}
+async fn shield_put(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(l): Json<shield::Lists>) -> Out {
+    if let Some(bad) = l.allow.iter().chain(&l.block).find(|s| net::Cidr::parse(s).is_none()) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("\"{bad}\" is not an address or range")));
+    }
+    let s = serde_json::to_string(&l).context("invalid lists")?;
+    ctx.db.set_setting("shield_lists", s).await?;
+    ctx.shield.set_lists(&l);
+    audit(&ctx, &u, &v, "changed protection lists", "").await?;
+    ok()
+}
+async fn unban(State(ctx): Cx, _: Deployer, Path(ip): Path<std::net::IpAddr>) -> Out {
+    ctx.shield.unban(ip);
+    ok()
+}
+
+// --- Server ---
+
+async fn server(State(ctx): Cx, _: Viewer) -> Out {
+    let panel = ctx.db.setting("panel_domain").await?.unwrap_or_default();
+    let p = panel.clone();
+    let error: Option<String> = ctx
+        .db
+        .read(move |c| Ok(c.query_row("SELECT error FROM certs WHERE host=?", [p], |r| r.get(0)).optional()?))
+        .await?;
+    Ok(Json(json!({
+        "public_ip": ctx.cfg.public_ip,
+        "docker": ctx.docker.ping().await.map_err(|e| format!("{e:#}")),
+        "panel_domain": panel,
+        "panel_ready": ctx.certs.has(&panel),
+        "panel_error": error,
+        "panel_dns": if panel.is_empty() { None } else { Some(certs::dns_state(&ctx, &panel).await) },
+    })))
+}
+#[derive(Deserialize)]
+struct ServerPut {
+    panel_domain: String,
+}
+async fn server_put(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(b): Json<ServerPut>) -> Out {
+    let host = if b.panel_domain.trim().is_empty() { String::new() } else { net::clean_host(&b.panel_domain).context("that is not a valid domain")? };
+    let h = host.clone();
+    ctx.db
+        .write(move |c| {
+            let n: i64 = c.query_row("SELECT count(*) FROM domains WHERE host=?", [&h], |r| r.get(0))?;
+            ensure!(n == 0, "an app already uses this domain");
+            db::set_setting(c, "panel_domain", &h)?;
+            c.execute("UPDATE certs SET retry_at=0 WHERE host=?", [h])?;
+            Ok(())
+        })
+        .await?;
+    crate::deploy::refresh_routes(&ctx).await?;
+    ctx.cert_wake.notify_one();
+    audit(&ctx, &u, &v, "changed panel domain", &host).await?;
+    ok()
+}
+async fn audit_list(State(ctx): Cx, _: Admin) -> Out {
+    let v = ctx
+        .db
+        .read(|c| {
+            db::rows(c, "SELECT at,user,ip,action,target FROM audit_log ORDER BY id DESC LIMIT 200", [], |r| {
+                Ok(json!({"at": r.get::<_, i64>(0)?, "user": r.get::<_, String>(1)?, "ip": r.get::<_, String>(2)?, "action": r.get::<_, String>(3)?, "target": r.get::<_, String>(4)?}))
+            })
+        })
+        .await?;
+    Ok(Json(json!(v)))
+}

@@ -1,0 +1,460 @@
+//! The reverse proxy: accepts connections, picks the app by hostname and
+//! forwards the request to its container.
+use crate::{
+    Ctx, net,
+    shield::{Connection, Preset, Verdict},
+};
+use anyhow::{Context as _, Result};
+use arc_swap::ArcSwap;
+use axum::body::Body;
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode, Version,
+    body::{Body as HttpBody, Frame, Incoming, SizeHint},
+    header::{self, HeaderName, HeaderValue},
+    service::service_fn,
+};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto,
+};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tower::ServiceExt;
+
+pub struct AppRoute {
+    pub app_id: String,
+    pub addr: Option<SocketAddr>,
+    pub preset: Preset,
+    pub in_flight: Arc<AtomicUsize>,
+}
+#[derive(Clone)]
+pub enum Target {
+    App(Arc<AppRoute>),
+    Redirect(String),
+    Panel,
+}
+#[derive(Clone)]
+pub struct Route {
+    pub target: Target,
+    pub https: bool,
+}
+pub type Routes = ArcSwap<HashMap<String, Route>>;
+pub type HttpClient = Client<HttpConnector, Body>;
+
+pub fn client() -> HttpClient {
+    let mut c = HttpConnector::new();
+    c.set_connect_timeout(Some(Duration::from_secs(5)));
+    c.set_nodelay(true);
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(32)
+        .pool_timer(TokioTimer::new())
+        .build(c)
+}
+
+/// The visitor as the control panel sees them.
+#[derive(Clone, Copy)]
+pub struct Visitor {
+    pub ip: IpAddr,
+    /// False when the request came through Cloudflare.
+    pub direct: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Entry {
+    Http,
+    Https,
+    Panel,
+}
+
+/// Counts a request as in flight until its response body is finished.
+struct InFlight(Arc<AtomicUsize>);
+impl InFlight {
+    fn new(c: &Arc<AtomicUsize>) -> Self {
+        c.fetch_add(1, SeqCst);
+        Self(c.clone())
+    }
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+struct Guarded(Incoming, #[allow(dead_code)] InFlight);
+impl HttpBody for Guarded {
+    type Data = bytes::Bytes;
+    type Error = hyper::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.0).poll_frame(cx)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.0.size_hint()
+    }
+}
+
+/// Listening sockets handed over by systemd, by name, or freshly bound ones.
+/// systemd keeps its sockets open while hosty restarts, so visitors wait for a
+/// moment instead of being refused.
+pub fn listeners(ctx: &Ctx) -> Result<Vec<(Entry, TcpListener)>> {
+    #[allow(unused_mut)]
+    let mut out: Vec<(Entry, std::net::TcpListener)> = vec![];
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        let mine = std::env::var("LISTEN_PID").is_ok_and(|p| p == std::process::id().to_string());
+        let n: i32 = std::env::var("LISTEN_FDS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        if mine && n > 0 {
+            let names = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
+            for (fd, name) in (3..3 + n).zip(names.split(':')) {
+                let entry = match name {
+                    "http" => Entry::Http,
+                    "https" => Entry::Https,
+                    "panel" => Entry::Panel,
+                    _ => continue,
+                };
+                // SAFETY: systemd passed this descriptor to us and nothing else owns it.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    out.push((entry, std::net::TcpListener::from_raw_fd(fd)));
+                }
+            }
+        }
+    }
+    for (entry, addr) in [
+        (Entry::Http, ctx.cfg.http),
+        (Entry::Https, ctx.cfg.https),
+        (Entry::Panel, ctx.cfg.panel),
+    ] {
+        if !out.iter().any(|(e, _)| *e == entry) {
+            let l = std::net::TcpListener::bind(addr)
+                .with_context(|| format!("cannot listen on {addr}. Is another web server running?"))?;
+            out.push((entry, l));
+        }
+    }
+    out.into_iter()
+        .map(|(e, l)| {
+            l.set_nonblocking(true)?;
+            Ok((e, TcpListener::from_std(l)?))
+        })
+        .collect()
+}
+
+pub async fn serve(ctx: Arc<Ctx>, entry: Entry, listener: TcpListener) {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("the provider supports TLS 1.2 and 1.3")
+        .with_no_client_auth()
+        .with_cert_resolver(ctx.certs.clone());
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let slots = Arc::new(tokio::sync::Semaphore::new(10_000));
+    loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else { return };
+        let (tcp, peer) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!("cannot accept a connection: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let peer = net::canonical(peer.ip());
+        // Cloudflare carries many visitors on few addresses.
+        let held: Option<Connection> = if net::is_cloudflare(peer) {
+            None
+        } else {
+            match ctx.shield.connect(peer) {
+                Some(c) => Some(c),
+                None => continue,
+            }
+        };
+        let (ctx, tls) = (ctx.clone(), tls.clone());
+        tokio::spawn(async move {
+            let _keep = (slot, held);
+            _ = tcp.set_nodelay(true);
+            if entry == Entry::Http {
+                connection(ctx, entry, tcp, peer).await;
+            } else if let Ok(Ok(s)) =
+                tokio::time::timeout(Duration::from_secs(10), tls.accept(tcp)).await
+            {
+                connection(ctx, entry, s, peer).await;
+            }
+        });
+    }
+}
+
+async fn connection(
+    ctx: Arc<Ctx>,
+    entry: Entry,
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    peer: IpAddr,
+) {
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let ctx = ctx.clone();
+        async move { Ok::<_, std::convert::Infallible>(handle(&ctx, req, peer, entry).await) }
+    });
+    let mut b = auto::Builder::new(TokioExecutor::new());
+    b.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(20));
+    b.http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(128)
+        .keep_alive_interval(Duration::from_secs(30));
+    _ = b.serve_connection_with_upgrades(TokioIo::new(io), svc).await;
+}
+
+fn page(status: StatusCode, title: &str, text: &str) -> Response<Body> {
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>\
+         <title>{title}</title><style>:root{{color-scheme:light dark}}body{{font:16px/1.5 system-ui;\
+         display:grid;place-content:center;min-height:90vh;margin:0 24px;max-width:none}}\
+         main{{max-width:28rem}}h1{{font-size:1.4rem;margin:0}}p{{opacity:.75}}</style>\
+         <main><h1>{title}</h1><p>{text}</p></main>"
+    );
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(html))
+        .expect("static response is valid")
+}
+fn redirect(status: StatusCode, to: &str) -> Response<Body> {
+    let mut r = Response::new(Body::empty());
+    match HeaderValue::from_str(to) {
+        Ok(v) => {
+            *r.status_mut() = status;
+            r.headers_mut().insert(header::LOCATION, v);
+        }
+        Err(_) => *r.status_mut() = StatusCode::BAD_REQUEST,
+    }
+    r
+}
+fn slow_down(status: StatusCode, secs: u64) -> Response<Body> {
+    let mut r = page(status, "Slow down", "Too many requests from your address. Please try again later.");
+    r.headers_mut().insert(header::RETRY_AFTER, secs.into());
+    r
+}
+
+async fn panel(ctx: &Ctx, req: Request<Incoming>, visitor: Visitor) -> Response<Body> {
+    let Some(router) = ctx.router.get() else {
+        return page(StatusCode::SERVICE_UNAVAILABLE, "Starting", "Hosty is starting.");
+    };
+    let mut req = req.map(Body::new);
+    req.extensions_mut().insert(visitor);
+    match router.clone().oneshot(req).await {
+        Ok(r) => r,
+        Err(e) => match e {},
+    }
+}
+
+async fn handle(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: IpAddr, entry: Entry) -> Response<Body> {
+    let ip = net::client_ip(peer, req.headers());
+    let visitor = Visitor { ip, direct: ip == peer };
+    if entry == Entry::Panel {
+        return panel(ctx, req, visitor).await;
+    }
+    let raw_host = req
+        .uri()
+        .authority()
+        .map(ToString::to_string)
+        .or_else(|| Some(req.headers().get(header::HOST)?.to_str().ok()?.to_owned()))
+        .unwrap_or_default();
+    let host = raw_host
+        .rsplit_once(':')
+        .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(raw_host.as_str(), |(h, _)| h)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let path = req.uri().path();
+
+    if entry == Entry::Http
+        && let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+    {
+        let answer = ctx.acme_tokens().get(token).cloned();
+        if let Some(a) = answer {
+            return Response::new(Body::from(a));
+        }
+    }
+    // Git hosts reject our self-signed address, so webhooks also work over
+    // plain HTTP on the bare IP. Each one carries its own signature.
+    if host == ctx.cfg.public_ip && path.starts_with("/api/hooks/") {
+        return panel(ctx, req, visitor).await;
+    }
+
+    let Some(route) = ctx.routes.load().get(&host).cloned() else {
+        return page(
+            StatusCode::NOT_FOUND,
+            "Nothing here yet",
+            "This address points to a hosty server, but no app uses it.",
+        );
+    };
+    if entry == Entry::Http && route.https && ctx.certs.has(&host) {
+        let q = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        return redirect(StatusCode::PERMANENT_REDIRECT, &format!("https://{host}{q}"));
+    }
+    match route.target {
+        Target::Panel if entry == Entry::Https => panel(ctx, req, visitor).await,
+        Target::Panel => page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Certificate pending",
+            "The panel opens here as soon as its certificate is ready.",
+        ),
+        Target::Redirect(to) => {
+            let q = req.uri().path_and_query().map_or("/", |p| p.as_str());
+            redirect(StatusCode::PERMANENT_REDIRECT, &format!("{to}{q}"))
+        }
+        Target::App(app) => {
+            let ua = req
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            match ctx.shield.check(ip, app.preset, req.method().as_str(), path, ua) {
+                Verdict::Allow => {}
+                Verdict::Slow(s) => return slow_down(StatusCode::TOO_MANY_REQUESTS, s),
+                Verdict::Banned(s) => return slow_down(StatusCode::FORBIDDEN, s),
+                Verdict::Blocked => {
+                    return page(StatusCode::FORBIDDEN, "Blocked", "This request is not allowed.");
+                }
+            }
+            let path = path.to_owned();
+            let r = forward(ctx, &app, req, ip, &host, entry == Entry::Https).await;
+            ctx.shield.observe(ip, app.preset, &path, r.status().as_u16());
+            r
+        }
+    }
+}
+
+const HOP_BY_HOP: [HeaderName; 6] = [
+    header::CONNECTION,
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+fn strip_hop_by_hop(h: &mut HeaderMap) {
+    let named: Vec<HeaderName> = h
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
+    for n in named.iter().chain(&HOP_BY_HOP) {
+        h.remove(n);
+    }
+    h.remove("keep-alive");
+}
+
+async fn forward(
+    ctx: &Ctx,
+    app: &AppRoute,
+    mut req: Request<Incoming>,
+    ip: IpAddr,
+    host: &str,
+    https: bool,
+) -> Response<Body> {
+    let guard = InFlight::new(&app.in_flight);
+    let Some(addr) = app.addr else {
+        return page(StatusCode::SERVICE_UNAVAILABLE, "App not running", "This app is stopped or has not been deployed yet.");
+    };
+    let upgrade = (req.version() == Version::HTTP_11 && req.method() == Method::GET)
+        .then(|| req.headers().get(header::UPGRADE).cloned())
+        .flatten();
+    let inbound = upgrade.is_some().then(|| hyper::upgrade::on(&mut req));
+
+    let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    let Ok(uri) = format!("http://{addr}{path}").parse() else {
+        return page(StatusCode::BAD_REQUEST, "Bad request", "The address is not valid.");
+    };
+    let (mut parts, body) = req.into_parts();
+    parts.uri = uri;
+    parts.version = Version::HTTP_11;
+    let h = &mut parts.headers;
+    strip_hop_by_hop(h);
+    if let Some(u) = &upgrade {
+        h.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        h.insert(header::UPGRADE, u.clone());
+    }
+    // HTTP/2 may split cookies; HTTP/1.1 apps expect one header.
+    if h.get_all(header::COOKIE).iter().count() > 1 {
+        let all: Vec<_> = h.get_all(header::COOKIE).iter().map(HeaderValue::as_bytes).collect();
+        if let Ok(v) = HeaderValue::from_bytes(&all.join(&b"; "[..])) {
+            h.insert(header::COOKIE, v);
+        }
+    }
+    let ip = ip.to_string();
+    for (name, value) in [
+        ("host", host),
+        ("x-forwarded-host", host),
+        ("x-forwarded-proto", if https { "https" } else { "http" }),
+        ("x-forwarded-for", &ip),
+        ("x-real-ip", &ip),
+    ] {
+        if let Ok(v) = HeaderValue::from_str(value) {
+            h.insert(HeaderName::from_static(name), v);
+        }
+    }
+    h.remove("forwarded");
+
+    let mut res = match ctx.http.request(Request::from_parts(parts, Body::new(body))).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!("{} did not answer: {e}", app.app_id);
+            return page(StatusCode::BAD_GATEWAY, "App not responding", "The app did not answer. If you own it, check its logs.");
+        }
+    };
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS
+        && let Some(inbound) = inbound
+    {
+        let outbound = hyper::upgrade::on(&mut res);
+        tokio::spawn(async move {
+            let _guard = guard;
+            if let (Ok(a), Ok(b)) = tokio::join!(inbound, outbound) {
+                _ = tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
+            }
+        });
+        let (p, _) = res.into_parts();
+        return Response::from_parts(p, Body::empty());
+    }
+    strip_hop_by_hop(res.headers_mut());
+    let (mut p, b) = res.into_parts();
+    p.version = Version::default();
+    Response::from_parts(p, Body::new(Guarded(b, guard)))
+}
+
+/// Waits until requests to a replaced container are finished.
+pub async fn drain(counter: &AtomicUsize, limit: Duration) {
+    let end = tokio::time::Instant::now() + limit;
+    // Give requests that already picked the old route time to be counted.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    while counter.load(SeqCst) > 0 && tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub async fn can_connect(addr: SocketAddr) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
