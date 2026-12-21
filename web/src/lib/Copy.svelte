@@ -11,4 +11,4 @@
   }
 </script>
 
-<button type="button" class="btn min-h-8 px-2.5 text-sm" onclick={copy}>{label}</button>
+<button type="button" class="btn" onclick={copy}>{label}</button>

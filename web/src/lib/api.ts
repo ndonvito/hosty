@@ -23,7 +23,11 @@ export interface App {
 }
 export interface Domain { id: string; host: string; https: boolean; redirect_to: string; cert: boolean; cert_error: string; cert_until: number }
 export interface Volume { id: string; docker_name: string; mount_path: string }
-export interface Detail { app: App; up: boolean; volumes: Volume[]; domains: Domain[]; deployments: Deployment[] }
+export interface Detail { app: App; up: boolean; volumes: Volume[]; domains: Domain[]; deployments: Deployment[]; project: string; created_at: number }
+/** Pairs are (used, total). CPU is a running total of clock ticks. */
+export interface Metrics { cores: number; cpu: [number, number] | null; memory: [number, number] | null; disk: [number, number] | null; uptime: number | null }
+/** Network is (received, sent). */
+export interface Usage { cpu_usec: number | null; memory: number | null; network: [number, number] | null }
 export interface GitSource { id: string; kind: 'github_app' | 'token'; name: string; host: string }
 export interface Repo { name: string; url: string; private: boolean; default_branch: string }
 export interface Dns { ok: boolean; cloudflare: boolean; found: string[]; expected: string }

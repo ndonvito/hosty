@@ -14,6 +14,21 @@ export function took(d: Deployment): string {
   const s = d.finished_at - d.started_at;
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
 }
+/** Splits a size into a short number and its unit. */
+export function size(bytes: number): [string, string] {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (bytes >= 1000 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return [i && bytes < 100 ? bytes.toFixed(1) : String(Math.round(bytes)), units[i]];
+}
+export function span(seconds: number): string {
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${Math.floor((seconds % 3600) / 60)}m` : `${Math.floor(seconds / 60)}m`;
+}
 export const repoName = (url: string) => {
   try {
     return new URL(url).pathname.replace(/^\/|\.git$|\/$/g, '');

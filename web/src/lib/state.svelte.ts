@@ -4,6 +4,10 @@ class Shared {
   path = $state(location.pathname);
   user = $state<User | null>(null);
   version = $state('');
+  /** The app whose pages are open. */
+  app = $state<{ name: string; project: string } | null>(null);
+  /** Whether the menu is open on small screens. */
+  menu = $state(false);
   toast = $state<{ text: string; bad: boolean } | null>(null);
 }
 export const shared = new Shared();
@@ -16,7 +20,18 @@ export const can = {
   },
 };
 
+export type Theme = 'light dark' | 'light' | 'dark';
+export function theme(): Theme {
+  const t = localStorage.getItem('theme');
+  return t === 'light' || t === 'dark' ? t : 'light dark';
+}
+export function setTheme(t: Theme) {
+  localStorage.setItem('theme', t);
+  document.documentElement.style.colorScheme = t;
+}
+
 export function go(path: string) {
+  shared.menu = false;
   if (path !== location.pathname) history.pushState(null, '', path);
   shared.path = path;
   scrollTo(0, 0);

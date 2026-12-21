@@ -1,18 +1,36 @@
 @import 'tailwindcss';
 
+@font-face {
+  font-family: 'Geist';
+  src: url('@fontsource-variable/geist/files/geist-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 @theme {
-  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
-  --font-mono: ui-monospace, 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace;
-  --color-page: light-dark(#f5f6f6, #131516);
-  --color-card: light-dark(#ffffff, #1b1e20);
-  --color-sunk: light-dark(#eceeee, #0e1011);
-  --color-line: light-dark(#d9dddd, #2e3336);
-  --color-edge: light-dark(#858c8e, #6c7679);
-  --color-ink: light-dark(#1b1d1f, #eceeef);
-  --color-dim: light-dark(#596063, #9fa8ab);
-  --color-good: light-dark(#11713f, #4fc985);
-  --color-warn: light-dark(#8a5200, #eab04e);
-  --color-bad: light-dark(#b3261e, #ff8f85);
+  --font-sans: 'Geist', system-ui, sans-serif;
+  --font-mono: 'Geist Mono', ui-monospace, Menlo, Consolas, monospace;
+  --color-page: light-dark(oklch(0.974 0.002 286), oklch(0.155 0.004 286));
+  --color-card: light-dark(#ffffff, oklch(0.198 0.005 286));
+  --color-frame: light-dark(oklch(0.953 0.003 286), oklch(0.18 0.005 286));
+  --color-sunk: light-dark(oklch(0.962 0.003 286), oklch(0.235 0.006 286));
+  --color-side: light-dark(oklch(0.985 0.001 286), oklch(0.172 0.005 286));
+  --color-on: light-dark(oklch(0.94 0.004 286), oklch(0.25 0.006 286));
+  --color-line: light-dark(oklch(0.912 0.004 286), oklch(1 0 0 / 0.09));
+  --color-edge: light-dark(oklch(0.87 0.005 286), oklch(1 0 0 / 0.16));
+  --color-ink: light-dark(oklch(0.18 0.006 286), oklch(0.96 0.002 286));
+  --color-dim: light-dark(oklch(0.5 0.014 286), oklch(0.72 0.012 286));
+  --color-main: light-dark(oklch(0.541 0.235 292), oklch(0.56 0.22 292));
+  --color-main-text: light-dark(oklch(0.5 0.235 292), oklch(0.76 0.14 292));
+  --color-good: light-dark(oklch(0.46 0.11 160), oklch(0.8 0.14 160));
+  --color-warn: light-dark(oklch(0.49 0.11 65), oklch(0.83 0.13 75));
+  --color-bad: light-dark(oklch(0.51 0.2 27), oklch(0.77 0.14 22));
 }
 
 @layer base {
@@ -20,13 +38,13 @@
     color-scheme: light dark;
   }
   body {
-    @apply bg-page text-ink font-sans text-[0.9375rem] leading-normal;
+    @apply bg-page font-sans text-sm text-ink antialiased;
   }
   h1 {
-    @apply text-2xl font-semibold tracking-tight text-balance;
+    @apply text-2xl font-semibold tracking-[-0.02em] text-balance;
   }
   h2 {
-    @apply text-base font-semibold;
+    @apply text-sm font-medium;
   }
   button,
   summary,
@@ -36,15 +54,19 @@
     cursor: pointer;
   }
   :focus-visible {
-    outline: 2px solid var(--color-ink);
+    outline: 2px solid var(--color-main);
     outline-offset: 2px;
   }
   [type='checkbox'],
   [type='radio'] {
-    accent-color: var(--color-ink);
-    inline-size: 1.05rem;
-    block-size: 1.05rem;
+    accent-color: var(--color-main);
+    inline-size: 1rem;
+    block-size: 1rem;
     flex: none;
+  }
+  ::placeholder {
+    color: var(--color-dim);
+    opacity: 1;
   }
   dialog:modal {
     overscroll-behavior: contain;
@@ -58,23 +80,32 @@
 
 @layer components {
   .btn {
-    @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-edge bg-card px-3.5 font-medium whitespace-nowrap no-underline;
+    @apply inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg border border-edge bg-card px-3 text-[0.8125rem] font-medium whitespace-nowrap no-underline shadow-xs pointer-coarse:min-h-10;
+    & > svg {
+      @apply size-3.5 flex-none;
+    }
     &:hover {
-      background: var(--color-sunk);
+      background: var(--color-on);
     }
     &:disabled {
       opacity: 0.55;
-      cursor: progress;
+      cursor: not-allowed;
     }
   }
   .btn-main {
-    @apply border-ink bg-ink text-page;
+    @apply border-transparent bg-main text-white;
     &:hover {
-      background: color-mix(in oklab, var(--color-ink) 85%, var(--color-page));
+      background: color-mix(in oklab, var(--color-main) 88%, black);
     }
   }
   .btn-bad {
-    @apply border-bad text-bad;
+    @apply text-bad;
+  }
+  .btn-icon {
+    @apply inline-flex size-8 flex-none items-center justify-center rounded-lg text-dim hover:bg-on hover:text-ink pointer-coarse:size-10;
+    & > svg {
+      @apply size-4;
+    }
   }
   .link {
     @apply underline decoration-edge underline-offset-3;
@@ -83,28 +114,56 @@
     }
   }
   .input {
-    @apply min-h-10 w-full min-w-0 rounded-md border border-edge bg-card px-3 text-base sm:text-[0.9375rem];
+    @apply min-h-8 w-full min-w-0 rounded-lg border border-edge bg-sunk px-2.5 text-base sm:text-sm pointer-coarse:min-h-10;
     &:user-invalid {
       border-color: var(--color-bad);
     }
+    &:disabled {
+      color: var(--color-dim);
+    }
   }
   .field {
-    @apply flex flex-col gap-1.5;
-    & > label,
-    & > .label {
+    @apply flex min-w-0 flex-col gap-1.5;
+    & > label {
       @apply font-medium;
     }
   }
   .hint {
-    @apply text-sm text-dim;
+    @apply text-[0.8125rem] text-dim;
   }
   .card {
-    @apply rounded-lg border border-line bg-card;
+    @apply rounded-xl border border-line bg-card shadow-xs;
   }
   .rows > * + * {
     @apply border-t border-line;
   }
   .note {
-    @apply rounded-md border border-line bg-sunk px-3.5 py-3;
+    @apply rounded-lg border border-line bg-sunk px-3.5 py-3;
+  }
+  .caps {
+    @apply text-xs tracking-wide text-dim uppercase;
+  }
+  /* A small bordered square that holds an icon. */
+  .tile {
+    @apply inline-flex size-6 flex-none items-center justify-center rounded-md border border-line bg-card text-dim shadow-xs;
+    & > svg {
+      @apply size-3.5;
+    }
+  }
+  .tile-on {
+    @apply border-main/30 bg-main/12 text-main-text;
+  }
+  /* One option out of a few, drawn as a card. */
+  .choice {
+    @apply flex cursor-pointer items-start gap-2.5 rounded-lg border border-edge px-3 py-2.5 font-medium hover:bg-sunk;
+    &:has(:checked) {
+      @apply border-main bg-main/6;
+    }
+    & > input {
+      @apply mt-0.5;
+    }
+    & .hint {
+      @apply block font-normal;
+    }
   }
 }

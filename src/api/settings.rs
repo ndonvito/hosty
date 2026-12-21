@@ -23,6 +23,7 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/shield", get(shield_get).put(shield_put))
         .route("/api/shield/bans/{ip}", delete(unban))
         .route("/api/server", get(server).put(server_put))
+        .route("/api/metrics", get(metrics))
         .route("/api/audit", get(audit_list))
 }
 
@@ -333,6 +334,9 @@ async fn server_put(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Vis
     ctx.cert_wake.notify_one();
     audit(&ctx, &u, &v, "changed panel domain", &host).await?;
     ok()
+}
+async fn metrics(State(ctx): Cx, _: Viewer) -> Out {
+    Ok(Json(json!(crate::monitor::server(&ctx.cfg.data_dir))))
 }
 async fn audit_list(State(ctx): Cx, _: Admin) -> Out {
     let v = ctx

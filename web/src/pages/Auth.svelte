@@ -31,10 +31,12 @@
   }
 </script>
 
-<main class="mx-auto w-full max-w-sm px-4 pt-[14vh] pb-12">
-  <p class="mb-8 text-lg font-bold tracking-tight">hosty</p>
-  <h1>{setup ? 'Set up your server' : 'Sign in'}</h1>
-  <form onsubmit={submit} class="mt-6 flex flex-col gap-5">
+<svelte:head><title>{setup ? 'Set up' : 'Sign in'} · hosty</title></svelte:head>
+<main class="mx-auto w-full max-w-sm px-4 pt-[12vh] pb-12">
+  <p class="mb-5 flex items-center justify-center gap-2.5 text-lg font-semibold"><img src="/icon.svg" alt="" class="size-8" /> hosty</p>
+  <div class="rounded-2xl border border-line bg-frame p-1"><div class="card p-6">
+  <h1 class="text-xl">{setup ? 'Set up your server' : 'Sign in'}</h1>
+  <form onsubmit={submit} class="mt-5 flex flex-col gap-5">
     {#if setup}
       <div class="field">
         <label for="token">Setup token</label>
@@ -62,4 +64,5 @@
     <p role="alert" class="text-bad empty:hidden">{error}</p>
     <button class="btn btn-main" disabled={busy}>{setup ? 'Create account' : 'Sign in'}</button>
   </form>
+  </div></div>
 </main>

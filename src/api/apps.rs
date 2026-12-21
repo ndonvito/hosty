@@ -28,6 +28,7 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/apps/{id}/domains", post(domain_add))
         .route("/api/apps/{id}/domains/{did}", get(domain_check).patch(domain_edit).delete(domain_remove))
         .route("/api/apps/{id}/logs", get(logs))
+        .route("/api/apps/{id}/usage", get(usage))
         .route("/api/apps/{id}/webhook", get(webhook_info))
         .route("/api/deployments/{id}", get(deployment))
         .route("/api/deployments/{id}/log", get(deployment_log))
@@ -182,8 +183,8 @@ async fn create(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
 }
 
 async fn detail(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
-    let app = load(&ctx, &id).await?;
-    let (volumes, mut domains, deployments) = ctx
+    let app_id = load(&ctx, &id).await?.id;
+    let (volumes, mut domains, deployments, project, created) = ctx
         .db
         .read(move |c| {
             let v = db::rows(c, "SELECT id,docker_name,mount_path FROM volumes WHERE app_id=? ORDER BY created_at", [&id], |r| {
@@ -202,14 +203,18 @@ async fn detail(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
             let p = db::rows(c, &format!("SELECT {DEPLOYMENT} FROM deployments d WHERE app_id=? ORDER BY created_at DESC,rowid DESC LIMIT 30"), [&id], |r| {
                 Ok(parsed(r.get(0)?))
             })?;
-            Ok((v, d, p))
+            let (project, created): (String, i64) =
+                c.query_row("SELECT p.name,a.created_at FROM apps a JOIN projects p ON p.id=a.project_id WHERE a.id=?", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok((v, d, p, project, created))
         })
         .await?;
     for d in &mut domains {
         d["cert"] = json!(d["host"].as_str().is_some_and(|h| ctx.certs.has(h)));
     }
+    // Read last, so a deployment that just finished never shows next to the app's old state.
+    let app = load(&ctx, &app_id).await?;
     let up = up_apps(&ctx).contains(&app.id);
-    Ok(Json(json!({"app": app, "up": up, "volumes": volumes, "domains": domains, "deployments": deployments})))
+    Ok(Json(json!({"app": app, "up": up, "volumes": volumes, "domains": domains, "deployments": deployments, "project": project, "created_at": created})))
 }
 
 fn check_app(a: &App) -> Result<()> {
@@ -520,6 +525,16 @@ async fn logs(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Result<impl 
     // Tell the page that the container ended, so it can reconnect to the next.
     let end = futures_util::stream::once(async { Event::default().event("end").data("") });
     Ok(sse(lines.chain(end)))
+}
+
+async fn usage(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
+    let app = load(&ctx, &id).await?;
+    let status = match &app.container_id {
+        Some(c) => ctx.docker.inspect(c).await?,
+        None => None,
+    };
+    let pid = status.filter(|s| s.running).and_then(|s| s.pid);
+    Ok(Json(json!(pid.map(crate::monitor::container))))
 }
 
 async fn deployment(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {

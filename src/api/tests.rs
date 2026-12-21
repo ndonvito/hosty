@@ -462,6 +462,11 @@ async fn demo() {
     tokio::spawn(proxy::serve(s.ctx.clone(), Entry::Panel, l));
     let (_, d) = s.app(json!({"API_KEY": "demo", "DATABASE_URL": "postgres://u:p@db/app"})).await;
     s.wait(&d).await;
+    for (name, image) in [("Shop API", "ghcr.io/me/shop-api:3"), ("Shop web", "ghcr.io/me/shop-web:3")] {
+        let p = s.ok("GET", "/api/overview", json!({})).await["projects"].as_array().unwrap().last().unwrap()["id"].clone();
+        let p = if name == "Shop API" { s.ok("POST", "/api/projects", json!({"name": "Storefront"})).await["id"].clone() } else { p };
+        s.ok("POST", "/api/apps", json!({"project_id": p, "name": name, "image": image})).await;
+    }
     println!("https://localhost:8443  me@example.com / correct horse");
     tokio::signal::ctrl_c().await.unwrap();
 }

@@ -1,8 +1,13 @@
 <script lang="ts">
+  import Rocket from '@lucide/svelte/icons/rocket';
   import { api, get, type GitSource, type Overview, type Project, type Repo } from '../lib/api';
   import { parseEnv, repoName } from '../lib/format';
+  import Frame from '../lib/Frame.svelte';
+  import Page from '../lib/Page.svelte';
   import { attempt, go } from '../lib/state.svelte';
 
+  /** The project to start with, if one was chosen. */
+  let { into }: { into: string } = $props();
   let projects = $state<Project[]>([]);
   let sources = $state<GitSource[]>([]);
   let project = $state('');
@@ -29,7 +34,7 @@
   attempt(async () => {
     const [o, s] = await Promise.all([get<Overview>('/overview'), get<GitSource[]>('/git')]);
     projects = o.projects;
-    project = o.projects[0]?.id ?? '';
+    project = (o.projects.find((p) => p.id === into) ?? o.projects[0])?.id ?? '';
     sources = s;
     if (github[0]) choose(github[0].id);
   });
@@ -73,22 +78,26 @@
         project_id: project, name, env: parseEnv(env), root_dir: root,
         ...(isImage ? { image } : { repo_url: url, branch, source_id: sourceId }),
       });
-      go(`/apps/${r.id}`);
+      go(`/apps/${r.id}/deployments`);
     });
     busy = false;
   }
 </script>
 
-<h1>New app</h1>
-<form onsubmit={submit} class="mt-6 flex max-w-xl flex-col gap-6">
-  <fieldset class="flex flex-col gap-2">
+<Page title="New app" sub="Choose the code and hosty does the rest." crumbs={[{ name: 'Dashboard', href: '/' }]}>
+<form onsubmit={submit} class="flex max-w-3xl flex-col gap-6">
+  <Frame title="Source">
+  <div class="flex flex-col gap-5">
+  <fieldset>
     <legend class="mb-2 font-medium">Where is the code?</legend>
+    <div class="grid gap-3 sm:grid-cols-[repeat(auto-fit,minmax(12rem,1fr))]">
     {#each github as g (g.id)}
-      <label class="flex items-center gap-2.5"><input type="radio" name="from" checked={from === g.id} onchange={() => choose(g.id)} /> GitHub, {g.name}</label>
+      <label class="choice"><input type="radio" name="from" checked={from === g.id} onchange={() => choose(g.id)} /> GitHub, {g.name}</label>
     {/each}
-    <label class="flex items-center gap-2.5"><input type="radio" name="from" checked={from === 'url'} onchange={() => choose('url')} /> Git address</label>
-    <label class="flex items-center gap-2.5"><input type="radio" name="from" checked={from === 'image'} onchange={() => choose('image')} /> Docker image</label>
-    {#if !github.length}<p class="hint"><a class="link" href="/settings/git">Connect GitHub</a> to pick from your repositories and deploy on every push.</p>{/if}
+    <label class="choice"><input type="radio" name="from" checked={from === 'url'} onchange={() => choose('url')} /> Git address</label>
+    <label class="choice"><input type="radio" name="from" checked={from === 'image'} onchange={() => choose('image')} /> Docker image</label>
+    </div>
+    {#if !github.length}<p class="hint mt-2"><a class="link" href="/settings/git">Connect GitHub</a> to pick from your repositories and deploy on every push.</p>{/if}
   </fieldset>
 
   {#if from === 'image'}
@@ -130,6 +139,11 @@
     </div>
   {/if}
 
+  </div>
+  </Frame>
+
+  <Frame title="App">
+  <div class="flex flex-col gap-5">
   <div class="field">
     <label for="name">Name</label>
     <input class="input" id="name" required maxlength="60" autocomplete="off" bind:value={name} oninput={() => (named = true)} />
@@ -158,5 +172,8 @@
       </div>
     </div>
   </details>
-  <div><button class="btn btn-main" disabled={busy}>Deploy</button></div>
+  </div>
+  </Frame>
+  <div><button class="btn btn-main" disabled={busy}><Rocket /> Deploy</button></div>
 </form>
+</Page>

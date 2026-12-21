@@ -2,6 +2,7 @@
   import { api, get, type Detail, type Dns, type Domain } from '../lib/api';
   import Copy from '../lib/Copy.svelte';
   import Dialog from '../lib/Dialog.svelte';
+  import Frame from '../lib/Frame.svelte';
   import { attempt, can } from '../lib/state.svelte';
   import Status from '../lib/Status.svelte';
 
@@ -29,11 +30,9 @@
   const label = (h: string) => (h.split('.').length > 2 ? h.split('.').slice(0, -2).join('.') : '@');
 </script>
 
-<div class="mb-4 flex items-center justify-between gap-3">
-  <p class="text-dim">Certificates are requested and renewed automatically.</p>
-  {#if can.deploy}<button class="btn" onclick={() => { host = to = ''; add.open(); }}>Add domain</button>{/if}
-</div>
-<ul class="card rows">
+<Frame title="Addresses" flush>
+  {#snippet actions()}{#if can.deploy}<button class="btn" onclick={() => { host = to = ''; add.open(); }}>Add domain</button>{/if}{/snippet}
+<ul class="rows">
   {#each d.domains as x (x.id)}
     {const r = $derived(dns[x.id])}
     <li class="px-4 py-3.5">
@@ -47,8 +46,8 @@
           {:else if x.https}<Status kind="warn" text={r && !r.ok ? 'Waiting for DNS' : 'Getting certificate'} />
           {:else}<Status kind="dim" text="Without HTTPS" />{/if}
           {#if can.deploy}
-            {#if !x.https}<button class="btn min-h-8 px-2.5 text-sm" onclick={() => act(() => api('PATCH', `${path}/${x.id}`, { https: true }))}>Turn on HTTPS</button>{/if}
-            <button class="btn min-h-8 px-2.5 text-sm" onclick={() => { chosen = x; remove.open(); }}>Remove</button>
+            {#if !x.https}<button class="btn" onclick={() => act(() => api('PATCH', `${path}/${x.id}`, { https: true }))}>Turn on HTTPS</button>{/if}
+            <button class="btn" onclick={() => { chosen = x; remove.open(); }}>Remove</button>
           {/if}
         </div>
       </div>
@@ -66,13 +65,14 @@
             <p class="wrap-anywhere">{x.cert_error}</p>
           {:else}<p>DNS is right. The certificate usually arrives within a minute.</p>{/if}
           {#if can.deploy && (x.cert_error || r?.ok)}
-            <button class="btn mt-3 min-h-8 px-2.5 text-sm" onclick={() => act(() => api('PATCH', `${path}/${x.id}`, {}), 'Trying again')}>Try again now</button>
+            <button class="btn mt-3" onclick={() => act(() => api('PATCH', `${path}/${x.id}`, {}), 'Trying again')}>Try again now</button>
           {/if}
         </div>
       {/if}
     </li>
   {:else}<li class="px-4 py-3.5 text-dim">No domains. Add one to make the app reachable.</li>{/each}
 </ul>
+</Frame>
 
 <Dialog bind:this={add} title="Add domain" action="Add domain" onsubmit={async () => { await api('POST', path, { host, redirect_to: to }); await load(); }}>
   <div class="field">

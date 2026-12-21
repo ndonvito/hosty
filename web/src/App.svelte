@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { api, get, whenSignedOut, type AppSummary, type Overview, type State } from './lib/api';
+  import { get, whenSignedOut, type AppSummary, type Overview, type State } from './lib/api';
   import { attempt, go, links, shared } from './lib/state.svelte';
   import AppPage from './pages/App.svelte';
   import Auth from './pages/Auth.svelte';
   import Home from './pages/Home.svelte';
   import NewApp from './pages/New.svelte';
+  import Sidebar from './lib/Sidebar.svelte';
+  import Page from './lib/Page.svelte';
   import Protection from './pages/Protection.svelte';
   import Settings from './pages/Settings.svelte';
 
@@ -27,19 +29,18 @@
   whenSignedOut(() => (shared.user = null));
 
   const parts = $derived(shared.path.split('/').filter(Boolean));
-  const nav = [
-    ['/', 'Apps'],
-    ['/protection', 'Protection'],
-    ['/settings', 'Settings'],
-  ];
-  const active = (href: string) =>
-    href === '/' ? ['', 'apps', 'new'].includes(parts[0] ?? '') : shared.path.startsWith(href);
+  let sheet: HTMLDialogElement | undefined = $state();
+  $effect(() => {
+    if (shared.menu) sheet?.showModal();
+    else sheet?.close();
+  });
 
   let finder: HTMLDialogElement | undefined = $state();
   let query = $state('');
   let apps = $state<AppSummary[]>([]);
   async function find() {
     query = '';
+    sheet?.close();
     finder?.showModal();
     await attempt(async () => (apps = (await get<Overview>('/overview')).apps));
   }
@@ -77,40 +78,22 @@
 {:else if ready && !shared.user}
   <Auth {setup} ondone={load} />
 {:else if ready}
-  <header class="border-b border-line bg-card">
-    <div class="mx-auto flex max-w-5xl flex-wrap items-center gap-x-6 px-4 sm:px-6">
-      <a href="/" class="py-3 text-lg font-bold tracking-tight">hosty</a>
-      <nav aria-label="Main" class="order-last flex w-full gap-5 sm:order-none sm:w-auto">
-        {#each nav as [href, name] (href)}
-          <a
-            {href}
-            aria-current={active(href) ? 'page' : undefined}
-            class="border-b-2 py-3 {active(href) ? 'border-ink font-medium' : 'border-transparent text-dim hover:text-ink'}">{name}</a
-          >
-        {/each}
-      </nav>
-      <div class="ml-auto flex items-center gap-2">
-        <button class="btn min-h-8 px-2.5 text-sm" onclick={find}>Search <kbd class="hidden text-dim sm:inline">Ctrl K</kbd></button>
-        <button
-          class="btn min-h-8 px-2.5 text-sm"
-          onclick={() => attempt(async () => { await api('POST', '/logout'); shared.user = null; })}>Sign out</button
-        >
-      </div>
+  <div class="lg:grid lg:grid-cols-[16rem_minmax(0,1fr)]">
+    <aside class="sticky top-0 hidden h-dvh border-r border-line lg:block"><Sidebar {find} /></aside>
+    <div class="min-w-0">
+      {#if parts.length === 0}<Home />
+      {:else if parts[0] === 'new'}<NewApp into={parts[1] ?? ''} />
+      {:else if parts[0] === 'apps' && parts[1]}
+        {#key parts[1]}<AppPage id={parts[1]} tab={parts[2] ?? ''} />{/key}
+      {:else if parts[0] === 'protection'}<Protection />
+      {:else if parts[0] === 'settings'}<Settings tab={parts[1] ?? ''} />
+      {:else}<Page title="Page not found"><p><a class="link" href="/">Go to your apps</a></p></Page>{/if}
     </div>
-  </header>
-  <main class="mx-auto max-w-5xl px-4 py-8 sm:px-6">
-    {#if parts.length === 0}<Home />
-    {:else if parts[0] === 'new'}<NewApp />
-    {:else if parts[0] === 'apps' && parts[1]}
-      {#key parts[1]}<AppPage id={parts[1]} tab={parts[2] ?? ''} />{/key}
-    {:else if parts[0] === 'protection'}<Protection />
-    {:else if parts[0] === 'settings'}<Settings tab={parts[1] ?? ''} />
-    {:else}
-      <h1>Page not found</h1>
-      <p class="mt-2"><a class="link" href="/">Go to your apps</a></p>
-    {/if}
-  </main>
-  <dialog bind:this={finder} closedby="any" aria-label="Search" class="card mx-auto mt-[12vh] w-[min(34rem,calc(100vw-2rem))] text-ink">
+  </div>
+  <dialog bind:this={sheet} closedby="any" aria-label="Menu" onclose={() => (shared.menu = false)} class="m-0 h-dvh max-h-none w-72 max-w-[85vw] border-r border-line text-ink">
+    <Sidebar {find} />
+  </dialog>
+  <dialog bind:this={finder} closedby="any" aria-label="Search" class="card mx-auto mt-[12vh] overflow-hidden p-0 w-[min(34rem,calc(100vw-2rem))] text-ink">
     <form
       onsubmit={(e) => {
         e.preventDefault();
@@ -118,7 +101,7 @@
       }}
     >
       <!-- svelte-ignore a11y_autofocus -->
-      <input class="w-full bg-transparent px-4 py-3.5 text-base outline-none" type="search" placeholder="Go to an app or a setting" aria-label="Search" autofocus bind:value={query} />
+      <input class="w-full bg-transparent px-4 py-3 text-base outline-none" type="search" placeholder="Go to an app or a setting" aria-label="Search" autofocus bind:value={query} />
     </form>
     <ul class="rows max-h-80 overflow-auto border-t border-line">
       {#each places as p (p.href)}

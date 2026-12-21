@@ -8,6 +8,7 @@ mod db;
 mod deploy;
 mod docker;
 mod git;
+mod monitor;
 mod net;
 mod proxy;
 mod shield;

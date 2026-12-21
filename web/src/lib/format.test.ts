@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { formatEnv, parseEnv, repoName } from './format';
+import { formatEnv, parseEnv, repoName, size, span } from './format';
 
 test('env files', () => {
   expect(
@@ -12,4 +12,8 @@ test('env round trip', () => {
 });
 test('repository names', () => {
   expect(repoName('https://github.com/me/site.git')).toBe('me/site');
+});
+test('sizes and time spans', () => {
+  expect([0, 999, 1000, 1536, 536870912, 5e12].map((n) => size(n).join(' '))).toEqual(['0 B', '999 B', '1.0 KB', '1.5 KB', '512 MB', '4.5 TB']);
+  expect([59, 3700, 200000].map(span)).toEqual(['0m', '1h 1m', '2d 7h']);
 });
