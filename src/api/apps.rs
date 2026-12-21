@@ -57,7 +57,8 @@ async fn overview(State(ctx): Cx, _: Viewer) -> Out {
                 c,
                 &format!(
                     "SELECT a.id,a.project_id,a.name,a.source_kind,a.repo_url,a.branch,a.image,a.desired,a.container_id IS NOT NULL,
-                     (SELECT host FROM domains WHERE app_id=a.id AND redirect_to='' ORDER BY https DESC,created_at LIMIT 1),
+                     (SELECT host FROM domains WHERE app_id=a.id AND redirect_to=''
+                      ORDER BY host IN (SELECT host FROM certs WHERE cert_pem<>'') DESC,https,created_at LIMIT 1),
                      (SELECT {DEPLOYMENT} FROM deployments d WHERE d.app_id=a.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
                      FROM apps a ORDER BY a.created_at"
                 ),

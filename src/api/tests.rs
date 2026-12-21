@@ -450,3 +450,18 @@ async fn input_is_checked() {
     let raw: String = s.ctx.db.read(|c| Ok(c.query_row("SELECT value FROM env_vars", [], |r| r.get(0))?)).await.unwrap();
     assert!(!raw.contains("very-secret"));
 }
+
+/// Not a test: serves the dashboard with fake containers, for trying the
+/// interface without Linux or Docker. Run with:
+///   cargo test demo -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs until stopped"]
+async fn demo() {
+    let s = Server::new().await;
+    let l = TcpListener::bind("127.0.0.1:8443").await.unwrap();
+    tokio::spawn(proxy::serve(s.ctx.clone(), Entry::Panel, l));
+    let (_, d) = s.app(json!({"API_KEY": "demo", "DATABASE_URL": "postgres://u:p@db/app"})).await;
+    s.wait(&d).await;
+    println!("https://localhost:8443  me@example.com / correct horse");
+    tokio::signal::ctrl_c().await.unwrap();
+}

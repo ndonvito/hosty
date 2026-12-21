@@ -1,0 +1,13 @@
+[Unit]
+Description=hosty http port
+
+[Socket]
+ListenStream=[::]:80
+BindIPv6Only=both
+FileDescriptorName=http
+Service=hosty.service
+Backlog=4096
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=hosty https port
+
+[Socket]
+ListenStream=[::]:443
+BindIPv6Only=both
+FileDescriptorName=https
+Service=hosty.service
+Backlog=4096
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

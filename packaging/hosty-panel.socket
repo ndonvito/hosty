@@ -1,0 +1,13 @@
+[Unit]
+Description=hosty panel port
+
+[Socket]
+ListenStream=[::]:8443
+BindIPv6Only=both
+FileDescriptorName=panel
+Service=hosty.service
+Backlog=4096
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

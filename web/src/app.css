@@ -1,0 +1,110 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace;
+  --color-page: light-dark(#f5f6f6, #131516);
+  --color-card: light-dark(#ffffff, #1b1e20);
+  --color-sunk: light-dark(#eceeee, #0e1011);
+  --color-line: light-dark(#d9dddd, #2e3336);
+  --color-edge: light-dark(#858c8e, #6c7679);
+  --color-ink: light-dark(#1b1d1f, #eceeef);
+  --color-dim: light-dark(#596063, #9fa8ab);
+  --color-good: light-dark(#11713f, #4fc985);
+  --color-warn: light-dark(#8a5200, #eab04e);
+  --color-bad: light-dark(#b3261e, #ff8f85);
+}
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+  }
+  body {
+    @apply bg-page text-ink font-sans text-[0.9375rem] leading-normal;
+  }
+  h1 {
+    @apply text-2xl font-semibold tracking-tight text-balance;
+  }
+  h2 {
+    @apply text-base font-semibold;
+  }
+  button,
+  summary,
+  select,
+  [type='checkbox'],
+  [type='radio'] {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+  [type='checkbox'],
+  [type='radio'] {
+    accent-color: var(--color-ink);
+    inline-size: 1.05rem;
+    block-size: 1.05rem;
+    flex: none;
+  }
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0.45);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-edge bg-card px-3.5 font-medium whitespace-nowrap no-underline;
+    &:hover {
+      background: var(--color-sunk);
+    }
+    &:disabled {
+      opacity: 0.55;
+      cursor: progress;
+    }
+  }
+  .btn-main {
+    @apply border-ink bg-ink text-page;
+    &:hover {
+      background: color-mix(in oklab, var(--color-ink) 85%, var(--color-page));
+    }
+  }
+  .btn-bad {
+    @apply border-bad text-bad;
+  }
+  .link {
+    @apply underline decoration-edge underline-offset-3;
+    &:hover {
+      text-decoration-color: currentColor;
+    }
+  }
+  .input {
+    @apply min-h-10 w-full min-w-0 rounded-md border border-edge bg-card px-3 text-base sm:text-[0.9375rem];
+    &:user-invalid {
+      border-color: var(--color-bad);
+    }
+  }
+  .field {
+    @apply flex flex-col gap-1.5;
+    & > label,
+    & > .label {
+      @apply font-medium;
+    }
+  }
+  .hint {
+    @apply text-sm text-dim;
+  }
+  .card {
+    @apply rounded-lg border border-line bg-card;
+  }
+  .rows > * + * {
+    @apply border-t border-line;
+  }
+  .note {
+    @apply rounded-md border border-line bg-sunk px-3.5 py-3;
+  }
+}

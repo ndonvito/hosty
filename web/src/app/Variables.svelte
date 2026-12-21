@@ -1,0 +1,49 @@
+<script lang="ts">
+  import { api, get } from '../lib/api';
+  import { formatEnv, parseEnv } from '../lib/format';
+  import { attempt } from '../lib/state.svelte';
+
+  let { id, apply, canApply }: { id: string; apply: () => Promise<unknown>; canApply: boolean } = $props();
+  let text = $state<string>();
+  let saved = $state('');
+  let show = $state(false);
+  let busy = $state(false);
+  $effect(() => {
+    attempt(async () => {
+      saved = text = formatEnv(await get(`/apps/${id}/env`));
+      // Nothing to hide yet, and hiding while someone types would be confusing.
+      show = !text;
+    });
+  });
+  const count = $derived(Object.keys(parseEnv(text ?? '')).length);
+  async function save(restart: boolean) {
+    busy = true;
+    const ok = await attempt(async () => {
+      await api('PUT', `/apps/${id}/env`, parseEnv(text ?? ''));
+      saved = text ?? '';
+    }, restart ? undefined : 'Saved. The next deployment uses these values.');
+    if (ok && restart) await apply();
+    busy = false;
+  }
+</script>
+
+{#if text !== undefined}
+  <div class="flex flex-col gap-3">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <label for="env" class="font-medium">Variables, one per line</label>
+      <button class="btn min-h-8 px-2.5 text-sm" aria-pressed={show} onclick={() => (show = !show)}>{show ? 'Hide values' : 'Show values'}</button>
+    </div>
+    {#if show}
+      <textarea id="env" class="input min-h-72 py-2.5 font-mono text-sm leading-relaxed" placeholder={'DATABASE_URL=postgres://...\nAPI_KEY=...'} spellcheck="false" bind:value={text}></textarea>
+    {:else}
+      <div class="input min-h-72 overflow-auto py-2.5 font-mono text-sm leading-relaxed">
+        {#each Object.keys(parseEnv(text)) as k (k)}<div>{k}=<span class="text-dim">••••••••</span></div>{/each}
+      </div>
+    {/if}
+    <p class="hint">{count} {count === 1 ? 'variable' : 'variables'}. Hosty also sets PORT unless you do. Values used while building, such as VITE_ ones, need a full deployment.</p>
+    <div class="flex flex-wrap gap-2">
+      {#if canApply}<button class="btn btn-main" disabled={busy || text === saved} onclick={() => save(true)}>Save and restart</button>{/if}
+      <button class="btn" disabled={busy || text === saved} onclick={() => save(false)}>Save only</button>
+    </div>
+  </div>
+{/if}
