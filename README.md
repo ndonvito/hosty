@@ -27,7 +27,7 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 - Team members as admin, deployer or viewer, for the whole server or some projects.
 
 **Small**
-- With 10 small apps running, the whole server used about 335 MB of memory, of which hosty about 30 MB. Databases come on top: Redis about 7 MB, PostgreSQL 30 to 50, MariaDB 120, MongoDB 170, MySQL 270.
+- After an hour idle with 10 small apps, hosty used 27 MB of memory, and hosty, Docker and fail2ban together about 240 MB. Ubuntu itself and your apps come on top; that test server showed 575 to 600 MB in use. Databases, when idle: Redis about 7 MB, PostgreSQL 30 to 50, MariaDB 120, MongoDB 170, MySQL 270.
 
 ## Install
 
