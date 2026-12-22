@@ -14,7 +14,7 @@ rm -f /etc/systemd/system/hosty*.s* /usr/local/bin/hosty /usr/local/bin/railpack
 rm -rf /usr/local/lib/hosty
 rm -f /etc/fail2ban/filter.d/hosty.conf /etc/fail2ban/jail.d/hosty.conf
 systemctl daemon-reload
-systemctl try-restart fail2ban || true
+systemctl try-restart fail2ban 2>/dev/null || true
 if [[ $all == yes ]]; then
   projects=$(docker ps -a --filter label=hosty.compose --format '{{.Label "com.docker.compose.project"}}' | sort -u)
   for l in app database compose; do

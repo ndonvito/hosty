@@ -2,7 +2,7 @@
 
 A small PaaS for one server. Push to Git, and your app is live with HTTPS. One Rust binary with SQLite; your apps run in Docker.
 
-> Early development. It has been tested on virtual machines, not yet on real servers with real users. See [what has not been tested](#not-tested-yet).
+> Early development. It has been tested on virtual machines and briefly on one small real server, not yet with real users. See [what has not been tested](#not-tested-yet).
 
 ## What it does
 
@@ -99,7 +99,7 @@ What to know before you trust it with something important:
 
 ## Not tested yet
 
-These work against stand-ins or are only covered by automated tests: the real Let's Encrypt and Cloudflare, the GitHub App, S3 at a real provider, sending email, arm64, and every system other than Ubuntu 26.04.
+These work against stand-ins or are only covered by automated tests: Cloudflare's API, the GitHub App, S3 at a real provider, sending email, arm64, and every system other than Ubuntu 26.04.
 
 ## Development
 
