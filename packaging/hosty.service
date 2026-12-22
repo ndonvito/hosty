@@ -13,6 +13,8 @@ ExecStart=/usr/local/bin/hosty serve
 Sockets=hosty-http.socket hosty-https.socket hosty-panel.socket
 EnvironmentFile=/etc/hosty/hosty.env
 Environment=HOME=/var/lib/hosty/home DOCKER_CONFIG=/var/lib/hosty/docker
+# Huge pages made hosty use 15 to 20 MB of memory where 3 to 4 are enough.
+Environment=MIMALLOC_ALLOW_THP=0
 Restart=always
 RestartSec=1
 TimeoutStopSec=15
