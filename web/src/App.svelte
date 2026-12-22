@@ -1,10 +1,21 @@
 <script lang="ts">
-  import { get, whenSignedOut, type AppSummary, type Overview, type State } from './lib/api';
-  import { attempt, go, links, shared } from './lib/state.svelte';
+  import { get, whenSignedOut, type Overview, type State } from './lib/api';
+  import { attempt, can, go, links, shared } from './lib/state.svelte';
   import AppPage from './pages/App.svelte';
   import Auth from './pages/Auth.svelte';
+  import Activity from './pages/Activity.svelte';
+  import Analytics from './pages/Analytics.svelte';
+  import Backups from './pages/Backups.svelte';
+  import DatabasePage from './pages/Database.svelte';
   import Home from './pages/Home.svelte';
+  import Invite from './pages/Invite.svelte';
+  import Monitoring from './pages/Monitoring.svelte';
   import NewApp from './pages/New.svelte';
+  import NewDatabase from './pages/NewDatabase.svelte';
+  import Notifications from './pages/Notifications.svelte';
+  import Team from './pages/Team.svelte';
+  import Templates from './pages/Templates.svelte';
+  import Upgrades from './pages/Upgrades.svelte';
   import Sidebar from './lib/Sidebar.svelte';
   import Page from './lib/Page.svelte';
   import Protection from './pages/Protection.svelte';
@@ -37,20 +48,21 @@
 
   let finder: HTMLDialogElement | undefined = $state();
   let query = $state('');
-  let apps = $state<AppSummary[]>([]);
+  let all = $state<Overview>();
   async function find() {
     query = '';
     sheet?.close();
     finder?.showModal();
-    await attempt(async () => (apps = (await get<Overview>('/overview')).apps));
+    await attempt(async () => (all = await get<Overview>('/overview')));
   }
   const places = $derived(
     [
-      ...apps.map((a) => ({ name: a.name, note: a.host ?? '', href: `/apps/${a.id}` })),
-      { name: 'New app', note: '', href: '/new' },
-      { name: 'Protection', note: 'Blocked visitors', href: '/protection' },
-      { name: 'Server settings', note: '', href: '/settings' },
-      { name: 'Git connections', note: '', href: '/settings/git' },
+      ...(all?.apps ?? []).map((a) => ({ name: a.name, note: a.host ?? '', href: `/apps/${a.id}` })),
+      ...(all?.databases ?? []).map((d) => ({ name: d.name, note: 'Database', href: `/databases/${d.id}` })),
+      ...(can.create ? [{ name: 'New app', note: '', href: '/new' }, { name: 'Ready-made apps', note: 'WordPress, n8n, Umami and more', href: '/templates' }, { name: 'New database', note: '', href: '/new-database' }] : []),
+      { name: 'Analytics', note: 'Visitors of all sites', href: '/analytics' },
+      ...(can.whole ? [{ name: 'Monitoring', note: 'CPU, memory and disk', href: '/monitoring' }, { name: 'Protection', note: 'Blocked visitors', href: '/protection' }, { name: 'Server settings', note: '', href: '/settings' }, { name: 'Git connections', note: 'GitHub, GitLab', href: '/settings/git' }] : []),
+      ...(can.admin ? [{ name: 'Backups', note: 'S3 storage and hosty itself', href: '/backups' }, { name: 'Upgrades', note: 'Restore points', href: '/settings/upgrades' }, { name: 'Cloudflare', note: 'DNS', href: '/settings/cloudflare' }, { name: 'Notifications', note: '', href: '/settings/notifications' }, { name: 'Team', note: 'Invite people', href: '/settings/team' }, { name: 'Activity', note: 'Who did what', href: '/settings/activity' }] : []),
       { name: 'Account', note: 'Password and two-factor login', href: '/settings/account' },
     ].filter((p) => (p.name + p.note).toLowerCase().includes(query.toLowerCase())),
   );
@@ -75,6 +87,8 @@
     <p class="my-3 text-dim">{failed}</p>
     <button class="btn" onclick={load}>Try again</button>
   </main>
+{:else if ready && parts[0] === 'invite'}
+  <Invite ondone={load} />
 {:else if ready && !shared.user}
   <Auth {setup} ondone={load} />
 {:else if ready}
@@ -85,6 +99,17 @@
       {:else if parts[0] === 'new'}<NewApp into={parts[1] ?? ''} />
       {:else if parts[0] === 'apps' && parts[1]}
         {#key parts[1]}<AppPage id={parts[1]} tab={parts[2] ?? ''} />{/key}
+      {:else if parts[0] === 'databases' && parts[1]}
+        {#key parts[1]}<DatabasePage id={parts[1]} tab={parts[2] ?? ''} />{/key}
+      {:else if parts[0] === 'templates'}<Templates into={parts[1] ?? ''} />
+      {:else if parts[0] === 'new-database'}<NewDatabase into={parts[1] ?? ''} />
+      {:else if parts[0] === 'analytics'}<Analytics />
+      {:else if parts[0] === 'monitoring'}<Monitoring />
+      {:else if parts[0] === 'backups'}<Backups />
+      {:else if shared.path === '/settings/team'}<Team />
+      {:else if shared.path === '/settings/notifications'}<Notifications />
+      {:else if shared.path === '/settings/upgrades'}<Upgrades />
+      {:else if shared.path === '/settings/activity'}<Activity />
       {:else if parts[0] === 'protection'}<Protection />
       {:else if parts[0] === 'settings'}<Settings tab={parts[1] ?? ''} />
       {:else}<Page title="Page not found"><p><a class="link" href="/">Go to your apps</a></p></Page>{/if}
@@ -101,7 +126,7 @@
       }}
     >
       <!-- svelte-ignore a11y_autofocus -->
-      <input class="w-full bg-transparent px-4 py-3 text-base outline-none" type="search" placeholder="Go to an app or a setting" aria-label="Search" autofocus bind:value={query} />
+      <input class="w-full bg-transparent px-4 py-3 text-base outline-none" type="search" placeholder="Go to an app, a database or a setting" aria-label="Search" autofocus bind:value={query} />
     </form>
     <ul class="rows max-h-80 overflow-auto border-t border-line">
       {#each places as p (p.href)}

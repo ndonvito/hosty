@@ -28,6 +28,7 @@
   --color-dim: light-dark(oklch(0.5 0.014 286), oklch(0.72 0.012 286));
   --color-main: light-dark(oklch(0.541 0.235 292), oklch(0.56 0.22 292));
   --color-main-text: light-dark(oklch(0.5 0.235 292), oklch(0.76 0.14 292));
+  --color-chart: light-dark(oklch(0.541 0.235 292), oklch(0.68 0.17 292));
   --color-good: light-dark(oklch(0.46 0.11 160), oklch(0.8 0.14 160));
   --color-warn: light-dark(oklch(0.49 0.11 65), oklch(0.83 0.13 75));
   --color-bad: light-dark(oklch(0.51 0.2 27), oklch(0.77 0.14 22));

@@ -3,6 +3,7 @@
   import Play from '@lucide/svelte/icons/play';
   import Rocket from '@lucide/svelte/icons/rocket';
   import Square from '@lucide/svelte/icons/square';
+  import Crons from '../app/Crons.svelte';
   import Deployments from '../app/Deployments.svelte';
   import Domains from '../app/Domains.svelte';
   import General from '../app/General.svelte';
@@ -13,10 +14,13 @@
   import { health } from '../lib/deployment';
   import { repoName } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
+  import History from '../lib/History.svelte';
   import Log from '../lib/Log.svelte';
   import Page from '../lib/Page.svelte';
+  import Report from '../lib/Report.svelte';
   import { attempt, can, go, poll, say, shared } from '../lib/state.svelte';
   import Status from '../lib/Status.svelte';
+  import Terminal from '../lib/Terminal.svelte';
 
   let { id, tab }: { id: string; tab: string } = $props();
   let d = $state<Detail>();
@@ -47,6 +51,10 @@
     protection: ['Protection', 'How strictly visitors of this app are limited.'],
     advanced: ['Advanced', ''],
     deployments: ['Deployments', 'The last versions can be rolled back to in seconds.'],
+    analytics: ['Analytics', 'Visitors of this app, counted by the server without cookies.'],
+    monitoring: ['Monitoring', 'One value a minute, kept for a week.'],
+    crons: ['Cron jobs', 'Commands that run inside the app at fixed times.'],
+    terminal: ['Terminal', ''],
     logs: ['Logs', 'What the app prints, live.'],
   };
   const act = (a: string, done?: string) =>
@@ -62,7 +70,7 @@
 {#if gone}
   <Page title="This app does not exist"><p><a class="link" href="/">Go to your apps</a></p></Page>
 {:else if d}
-  {const [title, sub] = $derived(titles[tab] ?? [d.app.name, d.app.source_kind === 'git' ? `${repoName(d.app.repo_url)} (${d.app.branch})` : d.app.image])}
+  {const [title, sub] = $derived(titles[tab] ?? [d.app.name, d.app.source_kind === 'git' ? `${repoName(d.app.repo_url)} (${d.app.branch})` : d.app.source_kind === 'compose' ? 'Compose file' : d.app.image])}
   <Page {title} {sub} crumbs={[{ name: d.project, href: '/' }, ...(titles[tab] ? [{ name: d.app.name, href: `/apps/${id}` }] : [])]}>
     {#snippet bar()}
       <Status {...health({ up: d!.up, desired: d!.app.desired, deployed: !!d!.app.container_id }, busy ? 'running' : d!.deployments[0]?.status)} />
@@ -82,6 +90,14 @@
         {#if d.app.container_id}
           {#key d.app.container_id}<Log path="/apps/{id}/logs" live />{/key}
         {:else}<p class="text-dim">Logs appear here after the first successful deployment.</p>{/if}
+      </Frame>
+    {:else if tab === 'analytics'}<Report path="/apps/{id}/analytics" />
+    {:else if tab === 'monitoring'}<History path="/apps/{id}/history" memory={d.app.mem_limit_mb ? d.app.mem_limit_mb * 1048576 : undefined} />
+    {:else if tab === 'crons'}<Crons {id} />
+    {:else if tab === 'terminal'}
+      <Frame title="Shell">
+        {#if d.app.container_id && d.app.desired === 'running'}{#key d.app.container_id}<Terminal path="/apps/{id}/terminal" />{/key}
+        {:else}<p class="text-dim">The app has to run first.</p>{/if}
       </Frame>
     {:else if tab === 'variables'}<Variables {id} apply={() => act('apply')} canApply={!!d.app.live_deployment} />
     {:else if tab === 'domains'}<Domains {d} {load} />

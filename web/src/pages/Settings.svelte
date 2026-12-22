@@ -18,6 +18,7 @@
   $effect(() => {
     if (tab === '') loadServer();
     if (tab === 'git') loadGit();
+    if (tab === 'cloudflare') loadCf();
   });
 
   /** GitHub expects a form sent from the browser. */
@@ -36,6 +37,11 @@
       f.submit();
     });
   }
+  let cf = $state<{ connected: boolean }>();
+  let zones = $state<{ id: string; name: string }[]>([]);
+  const loadCf = () => attempt(async () => { cf = await get('/cloudflare'); zones = cf?.connected ? await get('/cloudflare/zones') : []; });
+  let cfToken = $state('');
+  let cfOff: Dialog;
   let addToken: Dialog;
   let t = $state({ name: '', host: 'gitlab.com', username: '', token: '' });
   let drop: Dialog;
@@ -70,6 +76,28 @@
   </Frame>
   {#if can.admin}
     <p class="hint max-w-prose">Connecting GitHub creates a private GitHub App on your account that can only read the repositories you choose.</p>
+  {/if}
+</Page>
+{:else if tab === 'cloudflare'}
+<Page title="Cloudflare" sub="Hosty creates DNS records for you, and certificates also work behind Cloudflare's proxy.">
+  {#if cf?.connected}
+    <Frame title="Domains" flush>
+      {#snippet actions()}<button class="btn" onclick={() => cfOff.open()}>Disconnect</button>{/snippet}
+      <ul class="rows">{#each zones as z (z.id)}<li class="px-4 py-3 font-medium">{z.name}</li>{:else}<li class="px-4 py-3 text-dim">Loading</li>{/each}</ul>
+    </Frame>
+    <p class="hint">Add a domain to an app, and hosty offers to create its record. It never touches records it did not create.</p>
+  {:else if cf}
+    <Frame title="Connect">
+      <form class="flex max-w-xl flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/cloudflare', { token: cfToken }); cfToken = ''; await loadCf(); }, 'Connected'); }}>
+        <ol class="ml-5 list-decimal space-y-1.5">
+          <li>Open <a class="link" href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer">API tokens</a> at Cloudflare and create a custom token.</li>
+          <li>Give it the permissions Zone: Read and DNS: Edit. Zone Settings: Read is optional and lets hosty warn about a wrong SSL mode.</li>
+          <li>Limit it to the domains you want to use here.</li>
+        </ol>
+        <div class="field"><label for="cft">Token</label><input class="input font-mono" id="cft" type="password" required autocomplete="off" bind:value={cfToken} /></div>
+        <div><button class="btn btn-main">Connect</button></div>
+      </form>
+    </Frame>
   {/if}
 </Page>
 {:else if tab === 'account'}
@@ -145,6 +173,9 @@
   <div class="field"><label for="th">Git server</label><input class="input" id="th" required autocapitalize="none" spellcheck="false" bind:value={t.host} /></div>
   <div class="field"><label for="tu">Username</label><input class="input" id="tu" autocomplete="off" autocapitalize="none" bind:value={t.username} /><p class="hint">Needed for Bitbucket and Gitea. Leave empty for GitLab.</p></div>
   <div class="field"><label for="tt">Token</label><input class="input font-mono" id="tt" type="password" required autocomplete="off" bind:value={t.token} /><p class="hint">Read access to repositories is enough.</p></div>
+</Dialog>
+<Dialog bind:this={cfOff} bad title="Disconnect Cloudflare?" action="Disconnect" onsubmit={async () => { await api('DELETE', '/cloudflare'); await loadCf(); }}>
+  <p>The records stay as they are, but hosty no longer changes them. Certificates for domains behind the proxy and wildcards can then not be renewed.</p>
 </Dialog>
 <Dialog bind:this={drop} bad title="Remove {dropping?.name}?" action="Remove connection" onsubmit={async () => { await api('DELETE', `/git/${dropping?.id}`); await loadGit(); }}>
   <p>Apps that use it keep running, but private repositories can no longer deploy.{#if dropping?.kind === 'github_app'} You can delete the app itself in your GitHub settings.{/if}</p>

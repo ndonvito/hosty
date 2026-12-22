@@ -1,11 +1,20 @@
 <script lang="ts">
+  import Activity from '@lucide/svelte/icons/activity';
+  import Archive from '@lucide/svelte/icons/archive';
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import Box from '@lucide/svelte/icons/box';
+  import Bell from '@lucide/svelte/icons/bell';
+  import ChartLine from '@lucide/svelte/icons/chart-line';
+  import Clock from '@lucide/svelte/icons/clock';
+  import Cloud from '@lucide/svelte/icons/cloud';
   import Cpu from '@lucide/svelte/icons/cpu';
+  import DatabaseIcon from '@lucide/svelte/icons/database';
   import GitBranch from '@lucide/svelte/icons/git-branch';
   import Globe from '@lucide/svelte/icons/globe';
   import Hammer from '@lucide/svelte/icons/hammer';
+  import Gauge from '@lucide/svelte/icons/gauge';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
+  import History from '@lucide/svelte/icons/history';
   import LayoutDashboard from '@lucide/svelte/icons/layout-dashboard';
   import LayoutGrid from '@lucide/svelte/icons/layout-grid';
   import LogOut from '@lucide/svelte/icons/log-out';
@@ -15,7 +24,9 @@
   import Settings from '@lucide/svelte/icons/settings';
   import Shield from '@lucide/svelte/icons/shield';
   import Sliders from '@lucide/svelte/icons/sliders-horizontal';
+  import Terminal from '@lucide/svelte/icons/terminal';
   import User from '@lucide/svelte/icons/user-round';
+  import Users from '@lucide/svelte/icons/users-round';
   import Variable from '@lucide/svelte/icons/variable';
   import type { Component } from 'svelte';
   import { api } from './api';
@@ -25,13 +36,32 @@
   type Item = [href: string, name: string, icon: Component];
   const parts = $derived(shared.path.split('/').filter(Boolean));
   const inApp = $derived(parts[0] === 'apps' && !!parts[1]);
+  const inData = $derived(parts[0] === 'databases' && !!parts[1]);
   const groups = $derived.by((): [string, Item[]][] => {
+    const some = (on: boolean, ...i: Item[]) => (on ? i : []);
+    if (inData) {
+      const a = `/databases/${parts[1]}`;
+      return [
+        ['', [[a, 'General', LayoutGrid], ...some(can.deploy, [`${a}/settings`, 'Settings', Sliders])]],
+        ['Data', [[`${a}/backups`, 'Backups', Archive]]],
+        ['Observe', [[`${a}/monitoring`, 'Monitoring', Gauge], [`${a}/logs`, 'Logs', ScrollText], ...some(can.deploy, [`${a}/terminal`, 'Terminal', Terminal])]],
+      ];
+    }
     if (!inApp)
       return [
-        ['', [['/', 'Dashboard', LayoutDashboard]]],
-        ['Infrastructure', [['/protection', 'Protection', Shield], ['/settings/git', 'Git connections', GitBranch]]],
-        ['Manage', [['/settings', 'Server settings', Settings], ['/settings/account', 'Account', User]]],
-      ];
+        ['', [['/', 'Dashboard', LayoutDashboard], ['/analytics', 'Analytics', ChartLine], ...some(can.whole, ['/monitoring', 'Monitoring', Gauge])]],
+        ['Infrastructure', [
+          ...some(can.whole, ['/protection', 'Protection', Shield]),
+          ...some(can.admin, ['/backups', 'Backups', Archive]),
+          ...some(can.whole, ['/settings/git', 'Git connections', GitBranch]),
+          ...some(can.admin, ['/settings/cloudflare', 'Cloudflare', Cloud]),
+        ]],
+        ['Manage', [
+          ...some(can.whole, ['/settings', 'Server settings', Settings]),
+          ...some(can.admin, ['/settings/upgrades', 'Upgrades', History], ['/settings/notifications', 'Notifications', Bell], ['/settings/team', 'Team', Users], ['/settings/activity', 'Activity', Activity]),
+          ['/settings/account', 'Account', User],
+        ]],
+      ].filter((g): g is [string, Item[]] => g[1].length > 0);
     const a = `/apps/${parts[1]}`;
     const edit = (...i: Item[]) => (can.deploy ? i : []);
     return [
@@ -41,13 +71,13 @@
         [`${a}/domains`, 'Domains', Globe],
         ...edit([`${a}/variables`, 'Environment variables', Variable]),
         [`${a}/storage`, 'Storage', HardDrive],
-        ...edit([`${a}/resources`, 'Health and resources', Cpu], [`${a}/protection`, 'Protection', Shield], [`${a}/advanced`, 'Advanced', Sliders]),
+        ...edit([`${a}/crons`, 'Cron jobs', Clock], [`${a}/resources`, 'Health and resources', Cpu], [`${a}/protection`, 'Protection', Shield], [`${a}/advanced`, 'Advanced', Sliders]),
       ]],
       ['Deploy', [[`${a}/deployments`, 'Deployments', Rocket]]],
-      ['Observe', [[`${a}/logs`, 'Logs', ScrollText]]],
+      ['Observe', [[`${a}/analytics`, 'Analytics', ChartLine], [`${a}/monitoring`, 'Monitoring', Gauge], [`${a}/logs`, 'Logs', ScrollText], ...edit([`${a}/terminal`, 'Terminal', Terminal])]],
     ];
   });
-  const active = (href: string) => shared.path === href || (href === '/' && parts[0] === 'new');
+  const active = (href: string) => shared.path === href || (href === '/' && ['new', 'templates', 'new-database'].includes(parts[0]));
 </script>
 
 <div class="flex h-full flex-col bg-side">
@@ -60,11 +90,11 @@
       <Search class="size-4" /> Search <kbd class="ml-auto rounded border border-line bg-card px-1.5 font-mono text-[0.6875rem] pointer-coarse:hidden">Ctrl K</kbd>
     </button>
   </div>
-  <nav aria-label={inApp ? 'App' : 'Main'} class="flex-1 overflow-y-auto px-2 py-2.5">
-    {#if inApp}
+  <nav aria-label={inApp ? 'App' : inData ? 'Database' : 'Main'} class="flex-1 overflow-y-auto px-2 py-2.5">
+    {#if inApp || inData}
       <a href="/" class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-dim hover:text-ink"><ArrowLeft class="size-4" /> Dashboard</a>
       <div class="flex items-center gap-2.5 px-1.5 pt-1.5 pb-3">
-        <span class="tile tile-on"><Box /></span>
+        <span class="tile tile-on">{#if inData}<DatabaseIcon />{:else}<Box />{/if}</span>
         <div class="min-w-0"><p class="truncate font-medium">{shared.app?.name ?? ''}</p><p class="truncate text-xs text-dim">{shared.app?.project ?? ''}</p></div>
       </div>
     {/if}

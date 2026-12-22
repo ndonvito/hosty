@@ -1,11 +1,11 @@
-import type { AppSummary, Deployment } from './api';
+import type { AppSummary, Database, Deployment } from './api';
 
 type Pill = { kind: 'good' | 'warn' | 'bad' | 'dim'; text: string };
 const steps: Record<string, string> = {
   wait: 'Waiting for another build', clone: 'Downloading code', pull: 'Downloading image', build: 'Building', start: 'Starting', check: 'Waiting for the app to answer',
 };
-const reasons: Record<string, string> = { manual: 'Started by hand', push: 'Push', rollback: 'Rollback', settings: 'New settings', 'first deploy': 'First deploy' };
-export const reason = (x: Deployment) => reasons[x.reason] ?? x.reason;
+const reasons: Record<string, string> = { manual: 'Started by hand', push: 'Push', rollback: 'Rollback', settings: 'New settings', 'first deploy': 'First deploy', 'pull request': 'Pull request', 'container was missing': 'The container was missing' };
+export const reason = (x: Pick<Deployment, 'reason'>) => reasons[x.reason] ?? x.reason;
 
 export function deployment(x: Deployment): Pill {
   switch (x.status) {
@@ -23,4 +23,12 @@ export function health(a: Pick<AppSummary, 'up' | 'desired' | 'deployed'>, last?
   if (a.up) return { kind: 'good', text: 'Running' };
   if (last === 'failed') return { kind: 'bad', text: 'Deploy failed' };
   return a.deployed ? { kind: 'bad', text: 'Down' } : { kind: 'dim', text: 'Not deployed' };
+}
+
+export const engines: Record<string, string> = { postgres: 'PostgreSQL', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB', redis: 'Redis' };
+export function databaseHealth(d: Pick<Database, 'state' | 'desired'>, up = true): Pill {
+  if (d.state === 'creating') return { kind: 'warn', text: 'Starting' };
+  if (d.state === 'failed') return { kind: 'bad', text: 'Failed' };
+  if (d.desired === 'stopped') return { kind: 'dim', text: 'Stopped' };
+  return up ? { kind: 'good', text: 'Running' } : { kind: 'bad', text: 'Down' };
 }

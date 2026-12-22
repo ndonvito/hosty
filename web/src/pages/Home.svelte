@@ -1,14 +1,16 @@
 <script lang="ts">
   import Box from '@lucide/svelte/icons/box';
+  import Boxes from '@lucide/svelte/icons/boxes';
   import Clock from '@lucide/svelte/icons/clock';
   import Cpu from '@lucide/svelte/icons/cpu';
+  import DatabaseIcon from '@lucide/svelte/icons/database';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
   import MemoryStick from '@lucide/svelte/icons/memory-stick';
   import Pencil from '@lucide/svelte/icons/pencil';
   import Plus from '@lucide/svelte/icons/plus';
   import Trash from '@lucide/svelte/icons/trash-2';
   import { api, get, type Metrics, type Overview } from '../lib/api';
-  import { health } from '../lib/deployment';
+  import { databaseHealth, engines, health } from '../lib/deployment';
   import Dialog from '../lib/Dialog.svelte';
   import { ago, repoName, size, span } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
@@ -21,9 +23,12 @@
   const load = () => attempt(async () => (data = await get<Overview>('/overview')));
   $effect(() => poll(load, 4000));
 
+  /** Previews are shown with the app they belong to. */
+  const top = $derived(data?.apps.filter((a) => !a.parent_id) ?? []);
   let m = $state<Metrics>();
   let cpu = $state<number>();
   $effect(() => {
+    if (!can.whole) return;
     let last: Metrics['cpu'] = null;
     const read = () =>
       get<Metrics>('/metrics').then((r) => {
@@ -64,40 +69,41 @@
   const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 </script>
 
-<Page title="Dashboard" sub={data ? `${count(data.projects.length, 'project')} · ${count(data.apps.length, 'app')}` : ''}>
+<Page title="Dashboard" sub={data ? `${count(data.projects.length, 'project')} · ${count(top.length, 'app')} · ${count(data.databases.length, 'database')}` : ''}>
   {#snippet actions()}
     {#if can.admin}<button class="btn" onclick={() => edit('', '')}>New project</button>{/if}
-    {#if can.deploy}<a class="btn btn-main" href="/new"><Plus /> New app</a>{/if}
+    {#if can.create}<a class="btn btn-main" href="/new"><Plus /> New app</a>{/if}
   {/snippet}
 
-  <Stats {stats} />
+  {#if can.whole}<Stats {stats} />{/if}
   {#if data}
-    {#if data.apps.length === 0}
+    {#if data.apps.length === 0 && data.databases.length === 0}
       <Frame title="Deploy your first app">
         <p class="max-w-prose text-dim">Choose a Git repository and a branch. Hosty builds it, gives it an address and deploys again on every push.</p>
-        {#if can.deploy}<a class="btn btn-main mt-4" href="/new"><Plus /> New app</a>{/if}
+        {#if can.create}<div class="mt-4 flex flex-wrap gap-2"><a class="btn btn-main" href="/new"><Plus /> New app</a><a class="btn" href="/templates">Choose a ready-made app</a></div>{/if}
       </Frame>
     {/if}
     {#each data.projects as p (p.id)}
-      {const apps = $derived(data.apps.filter((a) => a.project_id === p.id))}
-      {#if apps.length || data.projects.length > 1}
-        <Frame title={p.name} sub={count(apps.length, 'app')}>
+      {const apps = $derived(top.filter((a) => a.project_id === p.id))}
+      {const databases = $derived(data.databases.filter((d) => d.project_id === p.id))}
+      {#if apps.length || databases.length || data.projects.length > 1}
+        <Frame title={p.name} sub={[count(apps.length, 'app'), databases.length && count(databases.length, 'database')].filter(Boolean).join(' · ')}>
           {#snippet actions()}
-            {#if can.admin && !apps.length && data!.projects.length > 1}
+            {#if can.admin && !apps.length && !databases.length && data!.projects.length > 1}
               <button class="btn-icon" aria-label="Delete {p.name}" title="Delete project" onclick={() => attempt(async () => { await api('DELETE', `/projects/${p.id}`); await load(); })}><Trash /></button>
             {/if}
             {#if can.admin}<button class="btn-icon" aria-label="Rename {p.name}" title="Rename project" onclick={() => edit(p.id, p.name)}><Pencil /></button>{/if}
-            {#if can.deploy}<a class="btn-icon" aria-label="New app in {p.name}" title="New app" href="/new/{p.id}"><Plus /></a>{/if}
+            {#if can.create}<a class="btn-icon" aria-label="New app in {p.name}" title="New app" href="/new/{p.id}"><Plus /></a>{/if}
           {/snippet}
-          {#if apps.length}
+          {#if apps.length || databases.length}
             <ul class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {#each apps as a (a.id)}
                 <li class="relative flex flex-col gap-4 rounded-xl border border-line p-4 shadow-xs hover:border-edge hover:bg-sunk/60">
                   <div class="flex items-start gap-3">
-                    <span class="tile size-9 rounded-lg [&>svg]:size-4"><Box /></span>
+                    <span class="tile size-9 rounded-lg [&>svg]:size-4">{#if a.source_kind === 'compose'}<Boxes />{:else}<Box />{/if}</span>
                     <div class="min-w-0 flex-1">
                       <a href="/apps/{a.id}" class="block truncate font-medium after:absolute after:inset-0 after:rounded-xl">{a.name}</a>
-                      <p class="truncate text-[0.8125rem] text-dim">{a.source_kind === 'git' ? `${repoName(a.repo_url)} (${a.branch})` : a.image}</p>
+                      <p class="truncate text-[0.8125rem] text-dim">{a.source_kind === 'git' ? `${repoName(a.repo_url)} (${a.branch})` : a.image || 'Compose file'}</p>
                     </div>
                   </div>
                   <p class="truncate text-[0.8125rem]">
@@ -109,8 +115,20 @@
                   </div>
                 </li>
               {/each}
+              {#each databases as x (x.id)}
+                <li class="relative flex flex-col gap-4 rounded-xl border border-line p-4 shadow-xs hover:border-edge hover:bg-sunk/60">
+                  <div class="flex items-start gap-3">
+                    <span class="tile size-9 rounded-lg [&>svg]:size-4"><DatabaseIcon /></span>
+                    <div class="min-w-0 flex-1">
+                      <a href="/databases/{x.id}" class="block truncate font-medium after:absolute after:inset-0 after:rounded-xl">{x.name}</a>
+                      <p class="truncate text-[0.8125rem] text-dim">{engines[x.engine] ?? x.engine} {x.version}</p>
+                    </div>
+                  </div>
+                  <div class="mt-auto flex items-center justify-between gap-2"><p class="truncate text-xs text-dim">{x.public_port ? `Open on port ${x.public_port}` : 'Private'}</p><Status {...databaseHealth(x)} /></div>
+                </li>
+              {/each}
             </ul>
-          {:else}<p class="text-dim">No apps in this project.</p>{/if}
+          {:else}<p class="text-dim">This project is empty.</p>{/if}
         </Frame>
       {/if}
     {/each}

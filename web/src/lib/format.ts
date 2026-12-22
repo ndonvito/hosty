@@ -57,3 +57,21 @@ export function formatEnv(env: Record<string, string>): string {
     })
     .join('\n');
 }
+
+const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+/** Says a cron schedule in words when it is a simple one. */
+export function every(schedule: string): string {
+  const m = /^(\d+) (\S+) (\S+) \* (\S+)$/.exec(schedule.trim());
+  const step = /^\*\/(\d+) \* \* \* \*$/.exec(schedule.trim());
+  if (step) return `Every ${step[1]} minutes`;
+  if (schedule.trim() === '* * * * *') return 'Every minute';
+  if (!m) return schedule;
+  const [, min, hour, day, week] = m;
+  if (hour === '*' && day === '*' && week === '*') return min === '0' ? 'Every hour' : `Every hour at minute ${min}`;
+  if (!/^\d+$/.test(hour)) return schedule;
+  const at = `at ${hour.padStart(2, '0')}:${min.padStart(2, '0')} UTC`;
+  if (day === '*' && week === '*') return `Every day ${at}`;
+  if (day === '*' && /^[0-7]$/.test(week)) return `Every ${days[+week % 7]} ${at}`;
+  if (week === '*' && /^\d+$/.test(day)) return `On day ${day} of every month ${at}`;
+  return schedule;
+}

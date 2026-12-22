@@ -3,34 +3,19 @@
   import MemoryStick from '@lucide/svelte/icons/memory-stick';
   import Network from '@lucide/svelte/icons/network';
   import Rocket from '@lucide/svelte/icons/rocket';
-  import { get, type Detail, type Usage } from '../lib/api';
+  import { get, type Detail } from '../lib/api';
   import { deployment, reason } from '../lib/deployment';
   import { ago, repoName, size, took } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
-  import { poll } from '../lib/state.svelte';
+  import { can, poll } from '../lib/state.svelte';
   import Stats, { type Stat } from '../lib/Stats.svelte';
   import Status from '../lib/Status.svelte';
+  import { usage } from '../lib/usage.svelte';
 
   let { d, address }: { d: Detail; address?: string } = $props();
-  let use = $state<Usage | null>(null);
-  let cpu = $state<number>();
-  let last: { at: number; usec: number } | undefined;
-  $effect(() => {
-    const load = () =>
-      get<Usage | null>(`/apps/${d.app.id}/usage`).then((u) => {
-        use = u;
-        const at = performance.now();
-        const usec = u?.cpu_usec ?? undefined;
-        // A restarted container counts from zero again.
-        if (usec !== undefined && last && usec >= last.usec) cpu = (usec - last.usec) / (at - last.at) / 10;
-        else cpu = undefined;
-        last = usec === undefined ? undefined : { at, usec };
-      }, () => {});
-    // CPU use is the difference between two readings, so take the second one soon.
-    const soon = setTimeout(load, 1000);
-    const stop = poll(load, 5000);
-    return () => { clearTimeout(soon); stop(); };
-  });
+  const u = usage(() => `/apps/${d.app.id}/usage`);
+  const use = $derived(u.now);
+  const cpu = $derived(u.cpu);
 
   const limit = $derived((d.app.mem_limit_mb ?? 0) * 1048576);
   const cores = $derived(d.app.cpu_limit ?? 1);
@@ -45,11 +30,23 @@
       { label: 'Last deploy', icon: Rocket, value: x ? took(x) || '–' : '–', note: x ? ago(x.created_at) : 'never' },
     ];
   });
-  const methods: Record<string, string> = { auto: 'Detected', dockerfile: 'Dockerfile', railpack: 'Railpack', static: 'Static site' };
+  // Ready-made apps say how to sign in the first time.
+  let note = $state('');
+  $effect(() => {
+    const image = d.app.source_kind === 'image' && d.app.image;
+    if (image) get<{ image: string; note: string }[]>('/templates').then((t) => (note = t.find((x) => x.image === image)?.note ?? ''), () => {});
+  });
+  const methods: Record<string, string> = { auto: 'Detected', dockerfile: 'Dockerfile', railpack: 'Railpack', static: 'Static site', compose: 'Docker Compose' };
+  const compose = $derived(d.app.source_kind === 'compose' || d.app.build_type === 'compose');
+  interface Service { name: string; state: string; image: string; status: string }
+  let services = $state<Service[]>([]);
+  $effect(() => {
+    if (compose && can.deploy) return poll(() => get<{ services: Service[] }>(`/apps/${d.app.id}/compose`).then((r) => (services = r.services), () => {}), 5000);
+  });
   const facts = $derived(
     (d.app.source_kind === 'git'
       ? [['Repository', repoName(d.app.repo_url)], ['Branch', d.app.branch], ['Build', methods[d.app.build_type] ?? d.app.build_type]]
-      : [['Image', d.app.image]]
+      : d.app.source_kind === 'compose' ? [['Source', 'Pasted Compose file']] : [['Image', d.app.image]]
     ).concat([
       ['Port', String(d.app.port ?? d.app.live_port ?? 'Detected')],
       ['Health check', d.app.health_path || 'Accepts connections'],
@@ -63,6 +60,8 @@
 
 <Stats {stats} />
 
+{#if note}<Frame title="First steps"><p class="max-w-prose">{note}</p></Frame>{/if}
+
 <Frame title="Configuration">
   <dl class="grid gap-x-6 gap-y-5 sm:grid-cols-2 lg:grid-cols-3">
     {#each facts as [k, v] (k)}
@@ -70,6 +69,26 @@
     {/each}
   </dl>
 </Frame>
+
+{#if services.length}
+  <Frame title="Services" sub="The containers of this Compose file." flush>
+    <ul class="rows">
+      {#each services as x (x.name)}
+        <li class="flex items-center justify-between gap-4 px-4 py-3">
+          <div class="min-w-0"><p class="font-medium">{x.name}</p><p class="truncate text-xs text-dim">{x.image} · {x.status}</p></div>
+          <Status kind={x.state === 'running' ? 'good' : 'dim'} text={x.state === 'running' ? 'Running' : x.state} />
+        </li>
+      {/each}
+    </ul>
+  </Frame>
+{/if}
+{#if d.previews.length}
+  <Frame title="Previews" sub="One copy for each open pull request. They disappear when it is closed." flush>
+    <ul class="rows">
+      {#each d.previews as x (x.id)}<li class="flex items-center justify-between gap-4 px-4 py-3"><a class="link font-medium" href="/apps/{x.id}">{x.name}</a><span class="text-xs text-dim">Pull request {x.pr}</span></li>{/each}
+    </ul>
+  </Frame>
+{/if}
 
 <Frame title="Activity" flush>
   {#snippet actions()}<a class="link text-xs text-dim" href="/apps/{d.app.id}/deployments">All deployments</a>{/snippet}

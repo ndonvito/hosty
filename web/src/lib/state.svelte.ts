@@ -18,6 +18,13 @@ export const can = {
   get admin() {
     return shared.user?.role === 'admin';
   },
+  /** Whether this person sees the whole server, not only some projects. */
+  get whole() {
+    return !!shared.user && !shared.user.projects;
+  },
+  get create() {
+    return can.deploy && can.whole;
+  },
 };
 
 export type Theme = 'light dark' | 'light' | 'dark';

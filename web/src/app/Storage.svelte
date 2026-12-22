@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, type Detail, type Volume } from '../lib/api';
+  import Backups from '../lib/Backups.svelte';
   import Dialog from '../lib/Dialog.svelte';
   import Frame from '../lib/Frame.svelte';
   import { attempt, can } from '../lib/state.svelte';
@@ -37,6 +38,9 @@
   {#if d.volumes.length && d.app.strategy === 'auto'}
     <p class="hint">With a volume, the old version stops before the new one starts, so two copies never write to the same files. Expect a short pause during deployments.</p>
   {/if}
+{#each d.volumes as v (v.id)}
+  <Backups kind="volume" target={v.docker_name} title="Backups of {v.mount_path}" warning="The app stops for a moment. What is there now is backed up first, then replaced." />
+{/each}
 
 <Dialog bind:this={add} title="Add volume" action="Add volume" onsubmit={async () => { await api('POST', `/apps/${d.app.id}/volumes`, { mount_path: path }); changed = true; await load(); }}>
   <div class="field">

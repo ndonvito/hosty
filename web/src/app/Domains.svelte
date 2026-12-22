@@ -9,11 +9,14 @@
   let { d, load }: { d: Detail; load: () => Promise<void> } = $props();
   let dns = $state<Record<string, Dns>>({});
   const waiting = $derived(d.domains.filter((x) => x.https && !x.cert).map((x) => x.id).join());
+  const managed = $derived(d.domains.filter((x) => x.dns_by_hosty).map((x) => x.id).join());
   // While a certificate is missing, keep checking what DNS says.
   $effect(() => {
-    if (!waiting) return;
+    // Domains at Cloudflare have settings to show even when all is well.
+    const ids = [...new Set([...waiting.split(','), ...managed.split(',')])].filter(Boolean);
+    if (!ids.length) return;
     const check = () => {
-      for (const id of waiting.split(',')) get<Dns>(`/apps/${d.app.id}/domains/${id}`).then((r) => (dns[id] = r), () => {});
+      for (const id of ids) get<Dns>(`/apps/${d.app.id}/domains/${id}`).then((r) => (dns[id] = r), () => {});
     };
     check();
     const t = setInterval(check, 15000);
@@ -23,6 +26,12 @@
   let add: Dialog;
   let host = $state('');
   let to = $state('');
+  let zones = $state<{ id: string; name: string }[]>([]);
+  if (can.create) get<typeof zones>('/cloudflare/zones').then((z) => (zones = z), () => {});
+  let record = $state(true);
+  let proxied = $state(false);
+  const clean = $derived(host.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^\*\./, '').replace(/\/.*$/, ''));
+  const zone = $derived(zones.find((z) => clean === z.name || clean.endsWith('.' + z.name)));
   let remove: Dialog;
   let chosen = $state<Domain>();
   const path = $derived(`/apps/${d.app.id}/domains`);
@@ -51,6 +60,13 @@
           {/if}
         </div>
       </div>
+      {#if x.dns_by_hosty}
+        <p class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.8125rem] text-dim">DNS record managed by hosty at Cloudflare{#if r?.proxied != null}, proxy {r.proxied ? 'on' : 'off'}
+          {#if can.create}<button class="link" onclick={() => act(async () => { await api('PATCH', `${path}/${x.id}`, { proxied: !r.proxied }); dns[x.id] = { ...r, proxied: !r.proxied }; }, 'Changed at Cloudflare')}>{r.proxied ? 'Turn off' : 'Turn on'}</button>{/if}{/if}</p>
+      {/if}
+      {#if r?.ssl_mode === 'flexible'}
+        <p class="note mt-3">Cloudflare connects to this server without encryption (SSL mode "Flexible"), which causes endless redirects. Change it to "Full (strict)" in Cloudflare under SSL/TLS.</p>
+      {/if}
       {#if x.https && !x.cert}
         <div class="note mt-3">
           {#if r && !r.ok}
@@ -74,11 +90,16 @@
 </ul>
 </Frame>
 
-<Dialog bind:this={add} title="Add domain" action="Add domain" onsubmit={async () => { await api('POST', path, { host, redirect_to: to }); await load(); }}>
+<Dialog bind:this={add} title="Add domain" action="Add domain" onsubmit={async () => { await api('POST', path, { host, redirect_to: to, ...(zone ? { create_dns: record, proxied: record && proxied } : {}) }); await load(); }}>
   <div class="field">
     <label for="host">Domain</label>
     <input class="input" id="host" required placeholder="www.example.com" autocapitalize="none" autocomplete="off" spellcheck="false" bind:value={host} />
+    {#if zones.length}<p class="hint">At Cloudflare: {zones.slice(0, 6).map((z) => z.name).join(', ')}{zones.length > 6 ? ' and more' : ''}. Names such as *.{zones[0].name} work too.</p>{/if}
   </div>
+  {#if zone}
+    <label class="flex items-start gap-2.5"><input class="mt-0.5" type="checkbox" bind:checked={record} /><span>Create the DNS record at Cloudflare</span></label>
+    {#if record}<label class="flex items-start gap-2.5"><input class="mt-0.5" type="checkbox" bind:checked={proxied} /><span>Use Cloudflare's proxy<span class="hint block">Hides the server's address, stops large attacks and shows visitor countries.</span></span></label>{/if}
+  {/if}
   {#if d.domains.some((x) => x.https && !x.redirect_to)}
     <div class="field">
       <label for="to">Visitors</label>

@@ -4,14 +4,15 @@
   import { parseEnv, repoName } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
   import Page from '../lib/Page.svelte';
-  import { attempt, go } from '../lib/state.svelte';
+  import NewTabs from '../lib/NewTabs.svelte';
+  import { attempt, can, go } from '../lib/state.svelte';
 
   /** The project to start with, if one was chosen. */
   let { into }: { into: string } = $props();
   let projects = $state<Project[]>([]);
   let sources = $state<GitSource[]>([]);
   let project = $state('');
-  /** 'image', 'url', or the id of a GitHub connection. */
+  /** 'image', 'compose', 'url', or the id of a GitHub connection. */
   let from = $state('url');
   let repos = $state<Repo[] | null>(null);
   let url = $state('');
@@ -21,6 +22,9 @@
   let branchError = $state('');
   let loading = $state(false);
   let image = $state('');
+  let compose = $state('');
+  /** Whether the repository has its own Compose file. */
+  let composed = $state(false);
   let name = $state('');
   let named = false;
   let root = $state('');
@@ -43,7 +47,7 @@
     url = branch = branchError = '';
     branches = [];
     repos = null;
-    if (f !== 'url' && f !== 'image')
+    if (f !== 'url' && f !== 'image' && f !== 'compose')
       get<Repo[]>(`/git/${f}/repos`).then((r) => from === f && (repos = r), (e) => (branchError = e.message));
   }
   function suggest(n: string) {
@@ -73,10 +77,9 @@
     e.preventDefault();
     busy = true;
     await attempt(async () => {
-      const isImage = from === 'image';
       const r = await api<{ id: string }>('POST', '/apps', {
         project_id: project, name, env: parseEnv(env), root_dir: root,
-        ...(isImage ? { image } : { repo_url: url, branch, source_id: sourceId }),
+        ...(from === 'image' ? { image } : from === 'compose' ? { compose } : { repo_url: url, branch, source_id: sourceId, build_type: composed ? 'compose' : 'auto' }),
       });
       go(`/apps/${r.id}/deployments`);
     });
@@ -85,6 +88,7 @@
 </script>
 
 <Page title="New app" sub="Choose the code and hosty does the rest." crumbs={[{ name: 'Dashboard', href: '/' }]}>
+<NewTabs {into} />
 <form onsubmit={submit} class="flex max-w-3xl flex-col gap-6">
   <Frame title="Source">
   <div class="flex flex-col gap-5">
@@ -96,6 +100,7 @@
     {/each}
     <label class="choice"><input type="radio" name="from" checked={from === 'url'} onchange={() => choose('url')} /> Git address</label>
     <label class="choice"><input type="radio" name="from" checked={from === 'image'} onchange={() => choose('image')} /> Docker image</label>
+    {#if can.admin}<label class="choice"><input type="radio" name="from" checked={from === 'compose'} onchange={() => choose('compose')} /> Compose file</label>{/if}
     </div>
     {#if !github.length}<p class="hint mt-2"><a class="link" href="/settings/git">Connect GitHub</a> to pick from your repositories and deploy on every push.</p>{/if}
   </fieldset>
@@ -105,6 +110,12 @@
       <label for="image">Image</label>
       <input class="input font-mono" id="image" required placeholder="ghcr.io/me/app:latest" autocapitalize="none" spellcheck="false" bind:value={image}
         onchange={() => suggest(image.split('/').pop()?.split(/[:@]/)[0] ?? '')} />
+    </div>
+  {:else if from === 'compose'}
+    <div class="field">
+      <label for="compose">Compose file</label>
+      <textarea class="input py-2 font-mono text-sm" id="compose" rows="14" required placeholder={'services:\n  web:\n    image: ghcr.io/me/app\n    ports: ["3000"]'} spellcheck="false" bind:value={compose}></textarea>
+      <p class="hint">The first service with a port gets the address. You can choose another one later.</p>
     </div>
   {:else}
     {#if from === 'url'}
@@ -158,7 +169,8 @@
   <details class="group">
     <summary class="font-medium">Advanced</summary>
     <div class="mt-4 flex flex-col gap-6">
-      {#if from !== 'image'}
+      {#if from !== 'image' && from !== 'compose'}
+        {#if can.admin}<label class="flex items-start gap-2.5"><input class="mt-0.5" type="checkbox" bind:checked={composed} /><span>Use the Compose file of this repository<span class="hint block">Starts every service in it, instead of building one app.</span></span></label>{/if}
         <div class="field">
           <label for="root">Folder in the repository</label>
           <input class="input font-mono" id="root" placeholder="apps/web" autocapitalize="none" spellcheck="false" bind:value={root} />

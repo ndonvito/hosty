@@ -10,6 +10,7 @@
   // The page refreshes in the background; keep what is being typed.
   let a = $state(untrack(() => ({ ...d.app })));
   const git = $derived(a.source_kind === 'git');
+  const compose = $derived(a.source_kind === 'compose' || a.build_type === 'compose');
   let sources = $state<GitSource[]>([]);
   let branches = $state<string[]>([]);
   let hook = $state<{ url: string; secret: string }>();
@@ -69,6 +70,11 @@
           <p class="hint">One per line. Leave empty to deploy on every change.</p>
         </div>
       {/if}
+      {#if !compose && !a.parent_id}
+        <label class="flex items-start gap-2.5 sm:col-span-2"><input class="mt-0.5" type="checkbox" bind:checked={a.previews} /><span>Preview every pull request<span class="hint block">Deploys a copy with this app's variables at its own address, and removes it when the pull request is closed. Up to 5 at a time, never for forks. {#if !viaApp}The webhook has to send pull request events too.{/if}</span></span></label>
+      {/if}
+    {:else if a.source_kind === 'compose'}
+      <div class="field sm:col-span-2"><label for="compose">Compose file</label><textarea class="input py-2 font-mono text-sm" id="compose" rows="20" required disabled={!can.admin} spellcheck="false" bind:value={a.compose}></textarea><p class="hint">Only admins can change it, because a Compose file can reach the whole server. Hosty gives the site its address, so ports are not opened to the internet. To open one anyway, give the service the label hosty.publish: "true".</p></div>
     {:else}
       <div class="field"><label for="image">Image</label><input class="input font-mono" id="image" required bind:value={a.image} /></div>
     {/if}
@@ -82,13 +88,14 @@
         <select class="input" id="type" bind:value={a.build_type}>
           <option value="auto">Detect automatically</option><option value="dockerfile">Dockerfile</option>
           <option value="railpack">Railpack</option><option value="static">Static site</option>
+          {#if can.admin || a.build_type === 'compose'}<option value="compose">Docker Compose</option>{/if}
         </select>
       </div>
       <div class="field"><label for="root">Folder in the repository</label><input class="input font-mono" id="root" placeholder="Top of the repository" bind:value={a.root_dir} /></div>
       {#if a.build_type === 'dockerfile' || a.build_type === 'auto'}
         <div class="field"><label for="df">Dockerfile</label><input class="input font-mono" id="df" required bind:value={a.dockerfile} /></div>
       {/if}
-      {#if a.build_type !== 'dockerfile'}
+      {#if a.build_type !== 'dockerfile' && !compose}
         <div class="field"><label for="bc">Build command</label><input class="input font-mono" id="bc" placeholder="Detected" bind:value={a.build_cmd} /></div>
       {/if}
       {#if a.build_type === 'static'}
@@ -97,28 +104,36 @@
         </div>
       </Frame>
     {/if}
+    {#if compose}
+      <Frame title="Website" sub="Which service answers visitors.">
+        <div class="grid gap-5 sm:grid-cols-2">
+          <div class="field"><label for="svc">Service</label><input class="input font-mono" id="svc" placeholder="Detected" autocapitalize="none" spellcheck="false" bind:value={a.service} /></div>
+          <div class="field"><label for="cport">Port</label><input class="input" id="cport" type="number" min="1" max="65535" placeholder="Detected" bind:value={a.port} /></div>
+        </div>
+      </Frame>
+    {/if}
   {:else if part === 'resources'}
     <Frame title="Run">
       <div class="flex flex-col gap-5">
-    <div class="field"><label for="sc">Start command</label><input class="input font-mono" id="sc" placeholder="Detected" bind:value={a.start_cmd} /></div>
+    {#if !compose}<div class="field"><label for="sc">Start command</label><input class="input font-mono" id="sc" placeholder="Detected" bind:value={a.start_cmd} /></div>
     <div class="grid gap-5 sm:grid-cols-3">
       <div class="field"><label for="port">Port</label><input class="input" id="port" type="number" min="1" max="65535" placeholder="Detected" bind:value={a.port} /></div>
       <div class="field"><label for="mem">Memory limit (MB)</label><input class="input" id="mem" type="number" min="16" placeholder="None" bind:value={a.mem_limit_mb} /></div>
       <div class="field"><label for="cpu">CPU limit (cores)</label><input class="input" id="cpu" type="number" min="0.05" step="0.05" placeholder="None" bind:value={a.cpu_limit} /></div>
-    </div>
+    </div>{/if}
     <div class="grid gap-5 sm:grid-cols-[2fr_1fr]">
       <div class="field"><label for="hp">Health check path</label><input class="input font-mono" id="hp" pattern="/.*" placeholder="/health" bind:value={a.health_path} /></div>
       <div class="field"><label for="ht">Start timeout (s)</label><input class="input" id="ht" type="number" min="5" max="900" required bind:value={a.health_timeout} /></div>
     </div>
     <p class="hint -mt-2">Without a path, the app counts as ready when it accepts connections.</p>
-    <div class="field">
+    {#if !compose}<div class="field">
       <label for="st">When a new version starts</label>
       <select class="input" id="st" bind:value={a.strategy}>
         <option value="auto">Choose automatically</option>
         <option value="rolling">Keep the old one until the new one answers</option>
         <option value="recreate">Stop the old one first</option>
       </select>
-    </div>
+    </div>{/if}
       </div>
     </Frame>
   {:else if part === 'protection'}
