@@ -72,6 +72,24 @@ pub fn client_ip(peer: IpAddr, headers: &hyper::HeaderMap) -> IpAddr {
         .map_or(peer, canonical)
 }
 
+/// Removes what visitors could use to pretend to be somebody else. hosty is not
+/// fooled by these headers, but an app might read them. `direct` means that the
+/// request did not come through Cloudflare.
+pub fn drop_forged(headers: &mut hyper::HeaderMap, direct: bool) {
+    let forged: Vec<_> = headers
+        .keys()
+        .filter(|k| {
+            let k = k.as_str();
+            matches!(k, "forwarded" | "x-client-ip" | "x-cluster-client-ip" | "x-original-forwarded-for" | "x-forwarded-port" | "fastly-client-ip")
+                || direct && (k.starts_with("cf-") || k == "true-client-ip")
+        })
+        .cloned()
+        .collect();
+    for k in forged {
+        headers.remove(k);
+    }
+}
+
 /// Lower-case hostname without port, or None if it is not a plausible one.
 pub fn clean_host(h: &str) -> Option<String> {
     let h = h.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -108,6 +126,22 @@ mod tests {
         let evil: IpAddr = "5.5.5.5".parse().unwrap();
         assert_eq!(client_ip(evil, &h), evil);
         assert_eq!(client_ip("104.16.1.1".parse().unwrap(), &h).to_string(), "9.9.9.9");
+    }
+    #[test]
+    fn forged_headers_do_not_reach_apps() {
+        let left = |direct| {
+            let mut h = hyper::HeaderMap::new();
+            for k in ["cf-connecting-ip", "cf-ipcountry", "true-client-ip", "x-client-ip", "forwarded", "accept"] {
+                h.append(k, "9.9.9.9".parse().unwrap());
+                h.append(k, "8.8.8.8".parse().unwrap());
+            }
+            drop_forged(&mut h, direct);
+            let mut k: Vec<_> = h.keys().map(|k| k.as_str().to_owned()).collect();
+            k.sort();
+            k
+        };
+        assert_eq!(left(true), ["accept"]);
+        assert_eq!(left(false), ["accept", "cf-connecting-ip", "cf-ipcountry", "true-client-ip"]);
     }
     #[test]
     fn hosts() {

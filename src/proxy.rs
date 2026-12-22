@@ -383,7 +383,7 @@ async fn handle(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: IpAddr, entry: Ent
             let page = req.method() == Method::GET && matches!(text("sec-fetch-dest").as_str(), "" | "document") && !text("sec-purpose").contains("prefetch");
             let (referrer, country) = (text("referer"), if visitor.direct { String::new() } else { text("cf-ipcountry") });
             let start = std::time::Instant::now();
-            let r = forward(ctx, &app, req, ip, &host, entry == Entry::Https).await;
+            let r = forward(ctx, &app, req, &visitor, &host, entry == Entry::Https).await;
             let status = r.status().as_u16();
             ctx.shield.observe(ip, app.preset, &path, status);
             let kind = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -431,7 +431,7 @@ async fn forward(
     ctx: &Ctx,
     app: &AppRoute,
     mut req: Request<Incoming>,
-    ip: IpAddr,
+    visitor: &Visitor,
     host: &str,
     https: bool,
 ) -> Response<Body> {
@@ -464,7 +464,8 @@ async fn forward(
             h.insert(header::COOKIE, v);
         }
     }
-    let ip = ip.to_string();
+    net::drop_forged(h, visitor.direct);
+    let ip = visitor.ip.to_string();
     for (name, value) in [
         ("host", host),
         ("x-forwarded-host", host),
@@ -476,7 +477,6 @@ async fn forward(
             h.insert(HeaderName::from_static(name), v);
         }
     }
-    h.remove("forwarded");
 
     let mut res = match ctx.http.request(Request::from_parts(parts, Body::new(body))).await {
         Ok(r) => r,

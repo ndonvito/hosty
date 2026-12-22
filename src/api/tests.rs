@@ -45,6 +45,7 @@ impl Fake {
 async fn web(l: TcpListener, image: String) {
     let app = Router::new().fallback(move |h: HeaderMap| async move {
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("-").to_owned();
+        assert!(!h.contains_key("cf-connecting-ip"), "a forged header reached the app");
         format!("{image}|{}|{}|{}", get("x-forwarded-for"), get("x-forwarded-proto"), get("host"))
     });
     _ = axum::serve(l, app).await;
@@ -255,7 +256,7 @@ impl Server {
         panic!("deployment did not finish");
     }
     async fn visit(&self, host: &str, path: &str) -> (u16, String) {
-        let r = self.web.get(format!("http://{}{path}", self.http)).header("host", host).header("x-forwarded-for", "6.6.6.6").send().await.unwrap();
+        let r = self.web.get(format!("http://{}{path}", self.http)).header("host", host).header("x-forwarded-for", "6.6.6.6").header("cf-connecting-ip", "6.6.6.6").send().await.unwrap();
         (r.status().as_u16(), r.text().await.unwrap())
     }
 }
