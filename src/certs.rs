@@ -265,7 +265,7 @@ fn builder(ctx: &Ctx) -> Result<instant_acme::AccountBuilder> {
 async fn account(ctx: &Ctx) -> Result<Account> {
     // Staging and production accounts are separate.
     let stored = ctx.db.setting("acme_account").await?;
-    if let Some(s) = stored {
+    if let Some(s) = stored.filter(|s| !s.is_empty()) {
         let v: serde_json::Value = serde_json::from_str(&ctx.crypto.decrypt("acme", &s)?)?;
         if v["directory"] == ctx.cfg.acme_directory.as_str() {
             let creds: AccountCredentials = serde_json::from_value(v["credentials"].clone())?;
@@ -291,9 +291,15 @@ async fn account(ctx: &Ctx) -> Result<Account> {
 }
 
 async fn issue(ctx: &Ctx, host: &str, dns: bool) -> Result<(String, String)> {
-    let account = account(ctx).await?;
     let ids = [Identifier::Dns(host.into())];
-    let mut order = account.new_order(&NewOrder::new(&ids)).await?;
+    let mut order = match account(ctx).await?.new_order(&NewOrder::new(&ids)).await {
+        // The authority no longer knows us, for example after a long time.
+        Err(instant_acme::Error::Api(p)) if p.r#type.as_deref().is_some_and(|t| t.ends_with(":accountDoesNotExist")) => {
+            ctx.db.set_setting("acme_account", String::new()).await?;
+            account(ctx).await?.new_order(&NewOrder::new(&ids)).await?
+        }
+        r => r?,
+    };
     let (mut tokens, mut proofs) = (vec![], vec![]);
     let result = async {
         let mut auths = order.authorizations();

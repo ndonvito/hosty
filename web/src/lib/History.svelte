@@ -15,7 +15,7 @@
     return poll(() => get<Sample[]>(p).then((r) => (rows = r), () => {}), 60000);
   });
   const step = $derived(Math.max(60, (hours * 3600) / 180));
-  const bytes = (n: number) => size(n).join(' ');
+  const text = (n: number) => size(n).join(' ');
   const percent = (n: number) => `${n.toFixed(n < 10 ? 1 : 0)} %`;
 </script>
 
@@ -24,8 +24,8 @@
   {#if rows}
     <div class="grid gap-x-8 gap-y-6 lg:grid-cols-2">
       <div class="min-w-0"><Chart label="CPU, of one core" {step} format={percent} points={rows.map((r) => [r[0], r[1]])} /></div>
-      <div class="min-w-0"><Chart label="Memory" {step} format={bytes} max={memory} points={rows.map((r) => [r[0], r[2]])} /></div>
-      {#if disk}<div class="min-w-0"><Chart label="Disk" {step} format={bytes} points={rows.map((r) => [r[0], r[3]])} /></div>{/if}
+      <div class="min-w-0"><Chart label="Memory" {step} format={text} bytes max={memory} points={rows.map((r) => [r[0], r[2]])} /></div>
+      {#if disk}<div class="min-w-0"><Chart label="Disk" {step} format={text} bytes points={rows.map((r) => [r[0], r[3]])} /></div>{/if}
     </div>
   {/if}
 </Frame>

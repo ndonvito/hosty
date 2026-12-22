@@ -22,6 +22,7 @@
     });
   $effect(() => poll(load, 8000));
   const others = $derived(all?.backups.filter((b) => b.kind !== 'server') ?? []);
+  const last = (plan: string) => { const b = all?.backups.find((x) => x.plan === plan); return b ? `last ${ago(b.created_at)}` : 'not run yet'; };
   const names = $derived(Object.fromEntries((all?.backups ?? []).map((b) => [b.target, b.name])));
   const label = (kind: string, target: string) => (kind === 'server' ? 'hosty itself' : (databases.find((d) => d.id === target)?.name ?? names[target] ?? target));
 
@@ -69,7 +70,7 @@
         {#each all.plans as p (p.id)}
           <li class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
             <p><span class="font-medium">{label(p.kind, p.target)}</span> <span class="text-dim">{every(p.schedule)}</span></p>
-            <p class="text-[0.8125rem] text-dim">{p.last_run ? `last ${ago(p.last_run)}` : 'not run yet'}</p>
+            <p class="text-[0.8125rem] text-dim">{last(p.id)}</p>
           </li>
         {:else}<li class="px-4 py-3.5 text-dim">Nothing is backed up automatically yet.</li>{/each}
       </ul>

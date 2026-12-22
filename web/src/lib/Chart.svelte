@@ -1,6 +1,6 @@
 <script lang="ts">
   /** One value over time, drawn as a line. A break in the data stays a break. */
-  let { label, points, format, step, max, marks = [], zero = false }: {
+  let { label, points, format, step, max, marks = [], zero = false, bytes = false }: {
     label: string;
     points: [at: number, value: number][];
     format: (n: number) => string;
@@ -11,6 +11,8 @@
     marks?: { at: number; text: string }[];
     /** Whether missing points mean zero instead of unknown. */
     zero?: boolean;
+    /** Whether the values are sizes, whose round numbers are different. */
+    bytes?: boolean;
   } = $props();
   const H = 150;
   let width = $state(600);
@@ -23,9 +25,11 @@
   const top = $derived.by(() => {
     if (max) return max;
     const m = Math.max(...points.map((p) => p[1]), 0);
-    if (!m) return 1;
-    const unit = 10 ** Math.floor(Math.log10(m));
-    return [1, 2, 3, 4, 5, 6, 8, 10].map((f) => f * unit).find((n) => n >= m) ?? m;
+    // Half of it is on the axis too, so it has to be a round number as well.
+    if (m <= 2) return 2;
+    const base = bytes ? 1024 ** Math.floor(Math.log2(m) / 10) : 1;
+    const unit = base * 10 ** Math.floor(Math.log10(m / base));
+    return [1, 2, 4, 6, 8, 10].map((f) => f * unit).find((n) => n >= m) ?? m;
   });
   const x = (t: number) => ((t - from) / (to - from)) * width;
   const y = (v: number) => H - (Math.min(v, top) / top) * (H - 8);
@@ -44,7 +48,11 @@
   const day = $derived(step >= 86400);
   const time = (t: number, full = false) =>
     new Date(t * 1000).toLocaleString([], day ? { day: 'numeric', month: 'short', timeZone: 'UTC' } : { ...(full || to - from > 90000 ? { day: 'numeric', month: 'short' } : {}), hour: '2-digit', minute: '2-digit' });
-  const ticks = $derived(Array.from({ length: width < 420 ? 3 : 5 }, (_, i, n = width < 420 ? 2 : 4) => from + ((to - from) * i) / n));
+  /** A label always belongs to a point. */
+  const ticks = $derived.by(() => {
+    const n = Math.min(width < 420 ? 2 : 4, points.length - 1);
+    return Array.from({ length: n + 1 }, (_, i) => points[Math.round((i * (points.length - 1)) / n)][0]);
+  });
 
   function near(px: number) {
     const t = from + (px / width) * (to - from);
@@ -81,7 +89,7 @@
     <svg {width} height={H + 22} class="block overflow-visible" aria-hidden="true">
       {#each [0, 0.5, 1] as f (f)}
         <line x1="0" x2={width} y1={y(top * f)} y2={y(top * f)} stroke="var(--color-line)" />
-        {#if f}<text x="0" y={y(top * f) + 12} class="fill-dim text-[0.6875rem] tabular-nums">{format(top * f)}</text>{/if}
+        {#if f}<text x="0" y={y(top * f) + 12} class="fill-dim stroke-card text-[0.6875rem] tabular-nums" stroke-width="4" paint-order="stroke">{format(top * f)}</text>{/if}
       {/each}
       {#each marks.filter((m) => m.at >= from && m.at <= to) as m, i (i)}
         <line x1={x(m.at)} x2={x(m.at)} y1="4" y2={H} stroke="var(--color-dim)" stroke-dasharray="2 3" opacity="0.6" />

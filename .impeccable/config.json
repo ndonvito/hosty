@@ -1,0 +1,20 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "geist",
+        "createdAt": "2026-12-21T23:50:12.904Z",
+        "reason": "Claude decided: user asked for the GUI to look like Rivetr, whose CSS uses this font"
+      },
+      {
+        "rule": "overused-font",
+        "value": "geist mono",
+        "createdAt": "2026-12-21T23:50:13.003Z",
+        "reason": "Claude decided: user asked for the GUI to look like Rivetr, whose CSS uses this font"
+      }
+    ]
+  }
+}
