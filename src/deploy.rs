@@ -532,7 +532,12 @@ async fn healthy(ctx: &Ctx, id: &str, expected: u16, fixed: bool, path: &str, li
         }
         if s.restarts > 0 || !s.running {
             return Err(hinted(
-                format!("the app exited while starting (code {})", s.exit_code),
+                // Docker forgets the code once it has started the app again.
+                if s.exit_code == 0 && s.restarts > 0 {
+                    "the app keeps exiting while starting".into()
+                } else {
+                    format!("the app exited while starting (code {})", s.exit_code)
+                },
                 "Read the app's last output in the log. A missing environment variable or a wrong start command are the usual causes.",
             ));
         }

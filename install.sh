@@ -231,17 +231,7 @@ HOSTY_RAILPACK_VERSION=v$RAILPACK
 EOF
   else
     sed -i "s/^HOSTY_RAILPACK_VERSION=.*/HOSTY_RAILPACK_VERSION=v$RAILPACK/" /etc/hosty/hosty.env
-    build=$(sed -n 's/^HOSTY_BUILD_MEMORY_MB=//p' /etc/hosty/hosty.env)
   fi
-  cat >/etc/systemd/system/hosty-build.slice <<EOF
-[Unit]
-Description=Limits for app builds, so that running apps stay responsive
-
-[Slice]
-MemoryMax=${build:-1536}M
-CPUWeight=20
-IOWeight=20
-EOF
   [[ ! -x /usr/local/bin/hosty ]] || cp -a /usr/local/bin/hosty /usr/local/bin/hosty.previous
   # Replacing by rename is safe while the old one runs.
   install -m 755 "$src" /usr/local/bin/hosty.new

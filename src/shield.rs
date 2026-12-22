@@ -303,11 +303,15 @@ impl Shield {
 
     pub fn bans(&self) -> Vec<Ban> {
         let now = Instant::now();
+        let rules = self.rules.load();
         let mut out = vec![];
         for s in &self.shards {
             let s = s.lock().unwrap_or_else(|e| e.into_inner());
             out.extend(s.iter().filter_map(|(ip, e)| {
                 let left = e.until?.checked_duration_since(now)?;
+                if rules.allow.iter().any(|c| c.contains(*ip)) {
+                    return None;
+                }
                 Some(Ban {
                     ip: ip.to_string(),
                     reason: e.reason,

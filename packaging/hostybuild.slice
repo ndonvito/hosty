@@ -1,0 +1,7 @@
+[Unit]
+Description=Limits for app builds, so that running apps stay responsive
+
+# hosty.service sets the memory limits from /etc/hosty/hosty.env.
+[Slice]
+CPUWeight=20
+IOWeight=20

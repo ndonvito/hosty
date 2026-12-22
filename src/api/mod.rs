@@ -257,8 +257,19 @@ struct Login {
     #[serde(default)]
     code: String,
 }
+/// fail2ban reads these lines. Proxied visitors get another wording: a
+/// firewall ban cannot reach them and could hit Cloudflare instead.
+fn log_refusal(v: &Visitor) {
+    if v.direct {
+        tracing::warn!("login failed from {}", v.ip);
+    } else {
+        tracing::warn!("login failed for proxied visitor {}", v.ip);
+    }
+}
 async fn login(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, Json(b): Json<Login>) -> Result<Response, ApiError> {
     if let Some(s) = ctx.logins.retry_after(v.ip) {
+        // Counted too, or somebody who hurries would never reach fail2ban's limit.
+        log_refusal(&v);
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("too many attempts, wait {s} seconds")));
     }
     if b.password.len() > 200 {
@@ -288,13 +299,7 @@ async fn login(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, Jso
     };
     let refuse = |msg: &str| {
         ctx.logins.failed(v.ip);
-        // fail2ban reads these lines. Proxied visitors get another wording: a
-        // firewall ban cannot reach them and could hit Cloudflare instead.
-        if v.direct {
-            tracing::warn!("login failed from {}", v.ip);
-        } else {
-            tracing::warn!("login failed for proxied visitor {}", v.ip);
-        }
+        log_refusal(&v);
         ApiError(StatusCode::UNAUTHORIZED, msg.into())
     };
     let Some((id, _, totp, last)) = found.filter(|_| good) else {

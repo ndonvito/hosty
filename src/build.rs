@@ -152,7 +152,7 @@ pub async fn image(r: &Request<'_>, log: &Log, cancel: &CancellationToken) -> Re
     })
     .await;
     let mut c = Command::new("docker");
-    c.args(["buildx", "build", "--builder=default", "--progress=plain", "--load", "--tag", r.tag]);
+    c.args(["buildx", "build", "--builder=default", "--progress=plain", "--load", "--provenance=false", "--tag", r.tag]);
     c.args(limits());
     match kind {
         Kind::Dockerfile => {
@@ -205,16 +205,10 @@ pub async fn image(r: &Request<'_>, log: &Log, cancel: &CancellationToken) -> Re
     Ok(kind)
 }
 
-/// Keeps builds from starving running apps. See packaging/hosty-build.slice.
-fn limits() -> Vec<String> {
-    match std::env::var("HOSTY_BUILD_LIMIT").as_deref() {
-        Ok("slice") => vec!["--cgroup-parent=hosty-build.slice".into()],
-        Ok("resource") => {
-            let mb = std::env::var("HOSTY_BUILD_MEMORY_MB").unwrap_or_else(|_| "1536".into());
-            vec!["--resource".into(), format!("memory={mb}m")]
-        }
-        _ => vec![],
-    }
+/// Keeps builds from starving running apps: hosty.service starts this systemd
+/// slice and sets its limits.
+fn limits() -> Option<&'static str> {
+    std::env::var("HOSTY_BUILD_LIMIT").is_ok_and(|v| v == "slice").then_some("--cgroup-parent=hostybuild.slice")
 }
 
 fn declared_args(dockerfile: &str) -> Vec<String> {
@@ -262,7 +256,7 @@ pub fn hint(log: &str) -> &'static str {
     let l = log.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| l.contains(w));
     if has(&["heap out of memory", "exit code: 137", "signal: killed", "cannot allocate memory", "oom"]) {
-        "The build ran out of memory. Raise HOSTY_BUILD_MEMORY_MB in /etc/hosty/hosty.env, or add swap."
+        "The build ran out of memory. Raise HOSTY_BUILD_MEMORY_MB in /etc/hosty/hosty.env and run systemctl restart hosty, or add swap."
     } else if has(&["no space left on device"]) {
         "The disk is full. Remove unused apps or images, then deploy again."
     } else if has(&["npm ci` can only install", "lockfile is not up to date", "frozen-lockfile", "err_pnpm_outdated_lockfile"]) {

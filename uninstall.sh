@@ -9,6 +9,7 @@ if [[ $all == yes ]]; then
   [[ $a == DELETE ]] || exit 1
 fi
 systemctl disable -q --now hosty.service hosty-http.socket hosty-https.socket hosty-panel.socket || true
+systemctl stop hostybuild.slice || true
 rm -f /etc/systemd/system/hosty*.s* /usr/local/bin/hosty /usr/local/bin/hosty.previous /usr/local/bin/railpack
 rm -f /etc/fail2ban/filter.d/hosty.conf /etc/fail2ban/jail.d/hosty.conf
 systemctl daemon-reload

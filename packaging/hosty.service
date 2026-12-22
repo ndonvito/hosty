@@ -1,10 +1,11 @@
 [Unit]
 Description=hosty
-After=network-online.target docker.service
-Wants=network-online.target docker.service
+After=network-online.target docker.service hostybuild.slice
+Wants=network-online.target docker.service hostybuild.slice
 Requires=hosty-http.socket hosty-https.socket hosty-panel.socket
 
 [Service]
+ExecStartPre=-/usr/bin/systemctl set-property --runtime hostybuild.slice MemoryMax=${HOSTY_BUILD_MEMORY_MB}M MemorySwapMax=${HOSTY_BUILD_MEMORY_MB}M
 ExecStart=/usr/local/bin/hosty serve
 Sockets=hosty-http.socket hosty-https.socket hosty-panel.socket
 EnvironmentFile=/etc/hosty/hosty.env
@@ -14,7 +15,9 @@ RestartSec=1
 TimeoutStopSec=15
 LimitNOFILE=65536
 OOMScoreAdjust=-500
-UMask=0077
+# Checked-out code must stay readable for apps that do not run as root. The
+# folders of hosty itself are closed to everyone else.
+UMask=0022
 
 # hosty controls Docker, so it is as powerful as root. These lines limit
 # accidents, not a determined attacker.
