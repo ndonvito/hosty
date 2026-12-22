@@ -2,18 +2,32 @@
 
 A small PaaS for one server. Push to Git, and your app is live with HTTPS. One Rust binary with SQLite; your apps run in Docker.
 
-> Early development. Not ready for production.
+> Early development. It has been tested on virtual machines, not yet on real servers with real users. See [what has not been tested](#not-tested-yet).
 
-## What works
+## What it does
 
-- Apps from GitHub, any Git server, or a Docker image. Pick a branch; every push to it deploys.
+**Apps**
+- From GitHub, any Git server, a Docker image, a Compose file, or one of 22 templates (WordPress, Ghost, Nextcloud, n8n, Umami and more).
+- Pick a branch; every push to it deploys. Pull requests can get their own temporary copy.
 - Builds with your Dockerfile, with Railpack (detects the language), or as a static site.
-- Deploys without downtime, automatic return to the old version on failure, one-click rollback.
-- Domains with automatic Let's Encrypt certificates, plus a free address for every app.
-- Encrypted variables, persistent volumes, memory and CPU limits, live logs.
-- Protection against floods, form spam and scanners. fail2ban for SSH and the panel.
+- Deploys without downtime, returns to the old version when the new one fails, and rolls back in one click.
+- Encrypted variables, persistent volumes, memory and CPU limits, live logs, a terminal and cron jobs.
 
-Next: Cloudflare, analytics, databases, Docker Compose, backups, metrics, terminal, cron jobs, notifications.
+**Domains**
+- Automatic Let's Encrypt certificates, plus a free address for every app before you own a domain.
+- Cloudflare: creates DNS records, switches the proxy, issues wildcard certificates and shows visitors' real addresses.
+
+**Data**
+- PostgreSQL, MySQL, MariaDB, MongoDB and Redis, private unless you open them.
+- Backups of databases, volumes and hosty itself, on the server or in S3, on a schedule, with restore.
+
+**Insight and protection**
+- Analytics without scripts or cookies, usage charts, and messages by email, Discord, Slack, Telegram or webhook.
+- Limits against floods, form spam and scanners. fail2ban for SSH and the panel.
+- Team members as admin, deployer or viewer, for the whole server or some projects.
+
+**Small**
+- With 10 small apps running, the whole server used about 335 MB of memory, of which hosty about 30 MB. Databases come on top: Redis about 7 MB, PostgreSQL 30 to 50, MariaDB 120, MongoDB 170, MySQL 270.
 
 ## Install
 
@@ -25,16 +39,67 @@ scp dist/hosty-linux-x86_64.tar.gz root@server:
 ssh root@server 'mkdir -p hosty && tar xzf hosty-linux-x86_64.tar.gz -C hosty && HOSTY_BINARY=hosty/hosty bash hosty/install.sh'
 ```
 
-Running it again upgrades. `uninstall.sh` removes hosty and keeps your data.
+The installer adds swap, Docker and the services, and offers to secure the server: firewall, fail2ban, automatic security updates and SSH by key only.
 
 | | |
 |---|---|
 | Settings | `/etc/hosty/hosty.env` |
 | Data | `/var/lib/hosty` |
-| Key for all stored secrets | `/etc/hosty/master.key`. Keep a copy somewhere safe. |
+| Key for all stored secrets | `/etc/hosty/master.key`. **Keep a copy somewhere safe**: backups are useless without it. |
 | Log | `journalctl -u hosty` |
 | Check the installation | `hosty doctor` |
 | Locked out | `sudo hosty reset-password you@example.com` |
+
+`uninstall.sh` removes hosty and keeps your data. With `--delete-everything` it deletes that too.
+
+## Upgrades and restore points
+
+Upgrade from the panel under Upgrades, with `sudo hosty upgrade`, or by running the installer again. Every upgrade:
+
+1. saves a restore point: program, settings, key, services and a checked copy of the database
+2. installs the new version, while systemd holds new connections
+3. checks that it answers and that your apps are up; if not, it goes back by itself
+
+If a problem shows only later, go back yourself. The last three restore points are kept.
+
+```sh
+sudo hosty restore-points
+sudo hosty restore                                         # the newest one
+sudo /usr/local/lib/hosty/restore-point restore            # when hosty does not start at all
+```
+
+A restore point holds hosty, not your apps' data. Apps, databases and volumes keep running and are not changed. Settings you changed after the restore point are lost; the database from before going back stays in `/var/lib/hosty/before-restore`.
+
+## Moving to another server
+
+1. Install hosty there and put your saved key into `/etc/hosty/master.key`.
+2. Run `sudo hosty restore-backup <file>` with a backup of hosty. Your apps are deployed again.
+3. Restore databases and volumes from their own backups in the panel. Backups in S3 are there right away; for backups kept on the old server, first copy its folder `/var/lib/hosty/backups`.
+
+## Security
+
+What to know before you trust it with something important:
+
+- hosty runs as root, because controlling Docker is the same as being root. An admin of the panel owns the server.
+- A deployer can run code in containers and make the server fetch any Git address. Only admins can use Compose files, or run commands in Compose apps, because those can reach the server's own files.
+- Previews run with the app's variables, so only branches of your own repository get one, never forks.
+- Build variables are visible to other users of the server while a build runs.
+- Backups are not encrypted, except for the secrets inside a backup of hosty. Use a private bucket.
+- Releases are checked against a SHA-256 list from the same place, which finds damaged downloads but not a hijacked release page. They are not signed yet.
+- Published database ports go around ufw, because Docker opens them itself. The panel warns about it.
+- The antispam stops scanners and small floods. A large attack has to be stopped before it reaches the server, for example by Cloudflare.
+
+## Limits
+
+- One server. No clusters, no private Docker registries, no Buildpacks.
+- An app with a volume pauses for a moment during a deployment, so two versions never write to the same files.
+- Compose apps are replaced service by service: no rollback and a short pause.
+- Analytics do not see page changes inside single-page apps, or pages answered by Cloudflare's cache.
+- Restarting hosty closes open WebSockets.
+
+## Not tested yet
+
+These work against stand-ins or are only covered by automated tests: the real Let's Encrypt and Cloudflare, the GitHub App, S3 at a real provider, sending email, arm64, and every system other than Ubuntu 26.04.
 
 ## Development
 

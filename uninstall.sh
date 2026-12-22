@@ -5,7 +5,7 @@ set -euo pipefail
 all=no
 [[ ${1:-} != --delete-everything ]] || all=yes
 if [[ $all == yes ]]; then
-  read -r -p "This deletes every app, volume and backup managed by hosty. Type DELETE to go on: " a </dev/tty
+  read -r -p "This deletes every app, database, volume and backup managed by hosty. Type DELETE to go on: " a </dev/tty
   [[ $a == DELETE ]] || exit 1
 fi
 systemctl disable -q --now hosty.service hosty-http.socket hosty-https.socket hosty-panel.socket || true
@@ -16,8 +16,15 @@ rm -f /etc/fail2ban/filter.d/hosty.conf /etc/fail2ban/jail.d/hosty.conf
 systemctl daemon-reload
 systemctl try-restart fail2ban || true
 if [[ $all == yes ]]; then
-  docker ps -aq --filter label=hosty.app | xargs -r docker rm -f >/dev/null
+  projects=$(docker ps -a --filter label=hosty.compose --format '{{.Label "com.docker.compose.project"}}' | sort -u)
+  for l in app database compose; do
+    docker ps -aq --filter "label=hosty.$l" | xargs -r docker rm -f >/dev/null
+  done
   docker volume ls -q --filter label=hosty.volume | xargs -r docker volume rm >/dev/null
+  for p in $projects; do
+    docker volume ls -q --filter "label=com.docker.compose.project=$p" | xargs -r docker volume rm >/dev/null
+  done
+  docker network ls -q --filter 'name=^hosty-' | xargs -r docker network rm >/dev/null || true
   docker images 'hosty/*' -q | sort -u | xargs -r docker rmi -f >/dev/null
   rm -rf /var/lib/hosty /etc/hosty
   echo "hosty and all its apps are gone. Docker, swap and the firewall stay."
