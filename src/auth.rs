@@ -39,6 +39,13 @@ pub struct User {
     pub email: String,
     pub role: Role,
     pub totp: bool,
+    /// The only projects this person may see. None means all.
+    pub projects: Option<Vec<String>>,
+}
+impl User {
+    pub fn may_see(&self, project: &str) -> bool {
+        self.projects.as_ref().is_none_or(|p| p.iter().any(|x| x == project))
+    }
 }
 
 pub fn hash_password(p: &str) -> Result<String> {
@@ -69,7 +76,8 @@ pub fn create_session(c: &Connection, user: &str) -> Result<String> {
 }
 pub fn session_user(c: &Connection, token: &str) -> Result<Option<User>> {
     Ok(c.query_row(
-        "SELECT u.id,u.email,u.role,u.totp_secret IS NOT NULL FROM sessions s JOIN users u ON u.id=s.user_id
+        "SELECT u.id,u.email,u.role,u.totp_secret IS NOT NULL,CASE WHEN u.role<>'admin' AND u.all_projects=0
+         THEN (SELECT json_group_array(project_id) FROM user_projects WHERE user_id=u.id) END FROM sessions s JOIN users u ON u.id=s.user_id
          WHERE s.token_hash=? AND s.expires_at>?",
         params![crypto::sha256_hex(token), now()],
         |r| {
@@ -78,6 +86,8 @@ pub fn session_user(c: &Connection, token: &str) -> Result<Option<User>> {
                 email: r.get(1)?,
                 role: Role::parse(&r.get::<_, String>(2)?),
                 totp: r.get(3)?,
+                // Anything unreadable means no project, never all of them.
+                projects: r.get::<_, Option<String>>(4)?.map(|p| serde_json::from_str(&p).unwrap_or_default()),
             })
         },
     )

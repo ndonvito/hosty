@@ -10,7 +10,7 @@ anyhow = "1"
 arc-swap = "1"
 argon2 = "0.5"
 async-trait = "0.1"
-axum = { version = "0.8", default-features = false, features = ["json", "query", "tokio", "http1", "macros"] }
+axum = { version = "0.8", default-features = false, features = ["json", "query", "tokio", "http1", "macros", "ws"] }
 base64 = "0.22"
 bollard = { version = "0.22", default-features = false, features = ["pipe"] }
 bytes = "1"
@@ -21,6 +21,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["server-auto", "client-legacy", "http1", "http2", "tokio", "service"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
 mimalloc = { version = "0.1", default-features = false }
 mime_guess = "2"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
@@ -64,3 +65,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Quick builds for trying things on a test server.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16

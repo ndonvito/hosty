@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), include_str!("../migrations/002_core.sql")];
 
 /// One writer connection and two readers. SQLite in WAL mode lets readers work
 /// while a write is in progress.
@@ -57,6 +57,15 @@ impl Db {
         })
     }
 
+    /// Opens the database of a running hosty without changing its structure.
+    pub fn attach(path: &Path) -> Result<Self> {
+        anyhow::ensure!(path.exists(), "hosty has no data on this server");
+        Ok(Self {
+            writer: Arc::new(Mutex::new(open(path)?)),
+            readers: Arc::new([Mutex::new(open(path)?), Mutex::new(open(path)?)]),
+        })
+    }
+
     /// Runs `f` in a transaction. An error rolls everything back.
     pub async fn write<T: Send + 'static>(
         &self,
@@ -87,6 +96,11 @@ impl Db {
         .await?
     }
 
+    /// Refreshes the statistics SQLite plans queries with.
+    pub async fn optimize(&self) -> Result<()> {
+        let w = self.writer.clone();
+        tokio::task::spawn_blocking(move || Ok(lock(&w).execute_batch("PRAGMA optimize")?)).await?
+    }
     pub async fn setting(&self, key: &'static str) -> Result<Option<String>> {
         self.read(move |c| get_setting(c, key)).await
     }

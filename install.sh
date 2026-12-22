@@ -5,6 +5,9 @@
 #   ... | sudo bash -s -- --harden        also secure the server, without asking
 #   ... | sudo bash -s -- --no-harden     do not ask
 #
+# Running it again upgrades. That first saves a restore point, and goes back to
+# it when the new version does not work.
+#
 # HOSTY_BINARY=/path/to/hosty installs a local build instead of downloading.
 # HOSTY_PUBLIC_IP=1.2.3.4 skips the detection of the public address.
 set -Eeuo pipefail
@@ -28,6 +31,8 @@ main() {
     case $1 in
       --harden) harden=yes ;;
       --no-harden) harden=no ;;
+      # Used by packaging/lib/restore-point, which checks the result itself.
+      --upgrade) harden=no ;;
       *) die "unknown option $1" ;;
     esac
     shift
@@ -37,6 +42,12 @@ main() {
 
   preflight
   packages
+  if [[ -x /usr/local/bin/hosty && -z ${HOSTY_RESTORE_POINT:-} ]]; then
+    upgrade_installed
+    if [[ $harden == yes ]]; then secure; fi
+    finish
+    return
+  fi
   swap
   docker_engine
   railpack
@@ -78,7 +89,9 @@ preflight() {
   [[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]] || die "this system uses cgroup v1; hosty needs cgroup v2"
   FREE_MB=$(df -Pm / | awk 'NR==2 {print $4}')
   RAM_MB=$(awk '/^MemTotal/ {print int($2/1024)}' /proc/meminfo)
-  ((FREE_MB > 4000)) || die "only $FREE_MB MB of disk space is free; hosty needs at least 4 GB"
+  local need=4000
+  [[ ! -x /usr/local/bin/hosty ]] || need=500
+  ((FREE_MB > need)) || die "only $FREE_MB MB of disk space is free; at least $need MB are needed"
   if ! systemctl is-active -q hosty-http.socket; then
     local p busy
     for p in 80 443 8443; do
@@ -198,9 +211,10 @@ public_ip() {
   echo "$ip"
 }
 
-hosty() {
-  say "Installing hosty"
+# Puts the program in $WORK/hosty and its files in $WORK/packaging.
+get_hosty() {
   local src=$WORK/hosty
+  [[ ! -e $src ]] || return 0
   if [[ -n ${HOSTY_BINARY:-} ]]; then
     cp "$HOSTY_BINARY" "$src"
     cp -R "$(dirname "${BASH_SOURCE[0]:-$0}")/packaging" "$WORK/packaging"
@@ -214,7 +228,27 @@ hosty() {
   fi
   chmod 755 "$src"
   "$src" version >/dev/null || die "this build of hosty does not run on this server"
+}
 
+# hosty is here already: the same steps as an upgrade from the panel.
+upgrade_installed() {
+  say "Upgrading hosty"
+  get_hosty
+  # A download holds its own installer.
+  [[ -f $WORK/install.sh ]] || cp "${BASH_SOURCE[0]}" "$WORK/install.sh"
+  local script=$WORK/packaging/lib/restore-point
+  [[ ! -f /usr/local/lib/hosty/restore-point ]] || script=/usr/local/lib/hosty/restore-point
+  cp "$script" "$WORK/restore-point"
+  trap - ERR
+  if ! bash "$WORK/restore-point" upgrade "$WORK"; then
+    die "$(jq -r .message /var/lib/hosty/upgrade.json)"
+  fi
+}
+
+hosty() {
+  say "Installing hosty"
+  get_hosty
+  local src=$WORK/hosty
   install -d -m 700 /etc/hosty /var/lib/hosty /var/lib/hosty/home /var/lib/hosty/docker
   # Builds may use most of the memory, but not all of it.
   local build=$((RAM_MB * 6 / 10))
@@ -228,15 +262,25 @@ HOSTY_PUBLIC_IP=$ip
 HOSTY_BUILD_LIMIT=slice
 HOSTY_BUILD_MEMORY_MB=$build
 HOSTY_RAILPACK_VERSION=v$RAILPACK
+HOSTY_RELEASES=https://github.com/$REPO/releases
 EOF
   else
     sed -i "s/^HOSTY_RAILPACK_VERSION=.*/HOSTY_RAILPACK_VERSION=v$RAILPACK/" /etc/hosty/hosty.env
   fi
-  [[ ! -x /usr/local/bin/hosty ]] || cp -a /usr/local/bin/hosty /usr/local/bin/hosty.previous
+  if [[ -n ${HOSTY_RESTORE_POINT:-} ]]; then
+    # Copy the database again with hosty stopped, so nothing is missing from the
+    # restore point. The sockets stay open: visitors wait instead of failing.
+    systemctl stop hosty.service
+    "$src" snapshot "$HOSTY_RESTORE_POINT/hosty.db"
+  fi
+  install -d /usr/local/lib/hosty
+  install -m 755 "$WORK"/packaging/lib/* /usr/local/lib/hosty/
   # Replacing by rename is safe while the old one runs.
   install -m 755 "$src" /usr/local/bin/hosty.new
   mv -f /usr/local/bin/hosty.new /usr/local/bin/hosty
   install -m 644 "$WORK"/packaging/hosty*.s* /etc/systemd/system/
+  # On disk before the first start, so a power cut leaves the old or the new one.
+  sync -f /usr/local/bin/hosty
   systemctl daemon-reload
   systemctl enable -q hosty-http.socket hosty-https.socket hosty-panel.socket hosty.service
   systemctl start hosty-http.socket hosty-https.socket hosty-panel.socket
@@ -247,14 +291,11 @@ EOF
       note "hosty $(/usr/local/bin/hosty version) is running"
       return
     fi
+    # Sites are unreachable while hosty crashes, so do not wait for a miracle.
+    (($(systemctl show -P NRestarts hosty.service) < 3)) || break
     sleep 1
   done
   journalctl -u hosty -n 20 --no-pager >&2
-  if [[ -x /usr/local/bin/hosty.previous ]]; then
-    mv -f /usr/local/bin/hosty.previous /usr/local/bin/hosty
-    systemctl restart hosty.service
-    die "the new version did not start, so the previous one is running again"
-  fi
   die "hosty did not start"
 }
 

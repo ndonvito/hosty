@@ -3,8 +3,11 @@ Description=hosty
 After=network-online.target docker.service hostybuild.slice
 Wants=network-online.target docker.service hostybuild.slice
 Requires=hosty-http.socket hosty-https.socket hosty-panel.socket
+# Never give up: when systemd does, it also closes the sockets of every site.
+StartLimitIntervalSec=0
 
 [Service]
+ExecStartPre=-/usr/local/lib/hosty/restore-point guard
 ExecStartPre=-/usr/bin/systemctl set-property --runtime hostybuild.slice MemoryMax=${HOSTY_BUILD_MEMORY_MB}M MemorySwapMax=${HOSTY_BUILD_MEMORY_MB}M
 ExecStart=/usr/local/bin/hosty serve
 Sockets=hosty-http.socket hosty-https.socket hosty-panel.socket
@@ -29,7 +32,6 @@ PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectClock=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
 
 [Install]

@@ -3,6 +3,7 @@
 use crate::{
     Ctx, net,
     shield::{Connection, Preset, Verdict},
+    stats::Hit,
 };
 use anyhow::{Context as _, Result};
 use arc_swap::ArcSwap;
@@ -24,7 +25,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}},
     },
     task::{Context, Poll},
     time::Duration,
@@ -37,6 +38,7 @@ pub struct AppRoute {
     pub addr: Option<SocketAddr>,
     pub preset: Preset,
     pub in_flight: Arc<AtomicUsize>,
+    pub sent: Arc<AtomicU64>,
 }
 #[derive(Clone)]
 pub enum Target {
@@ -91,7 +93,12 @@ impl Drop for InFlight {
         self.0.fetch_sub(1, SeqCst);
     }
 }
-struct Guarded(Incoming, #[allow(dead_code)] InFlight);
+/// Also adds up the bytes sent.
+struct Guarded {
+    body: Incoming,
+    _guard: InFlight,
+    sent: Arc<AtomicU64>,
+}
 impl HttpBody for Guarded {
     type Data = bytes::Bytes;
     type Error = hyper::Error;
@@ -99,13 +106,19 @@ impl HttpBody for Guarded {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.0).poll_frame(cx)
+        let f = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(f))) = &f
+            && let Some(d) = f.data_ref()
+        {
+            self.sent.fetch_add(d.len() as u64, Relaxed);
+        }
+        f
     }
     fn is_end_stream(&self) -> bool {
-        self.0.is_end_stream()
+        self.body.is_end_stream()
     }
     fn size_hint(&self) -> SizeHint {
-        self.0.size_hint()
+        self.body.size_hint()
     }
 }
 
@@ -164,10 +177,14 @@ pub async fn serve(ctx: Arc<Ctx>, entry: Entry, listener: TcpListener) {
         .with_cert_resolver(ctx.certs.clone());
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    let slots = Arc::new(tokio::sync::Semaphore::new(10_000));
     loop {
-        let Ok(slot) = slots.clone().acquire_owned().await else { return };
-        let (tcp, peer) = match listener.accept().await {
+        let Ok(slot) = ctx.connections.clone().acquire_owned().await else { return };
+        let accepted = tokio::select! {
+            a = listener.accept() => a,
+            // New visitors now wait in systemd's socket for the next hosty.
+            () = ctx.stopping.cancelled() => return,
+        };
+        let (tcp, peer) = match accepted {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!("cannot accept a connection: {e}");
@@ -206,7 +223,11 @@ async fn connection(
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     peer: IpAddr,
 ) {
+    let stopping = ctx.stopping.clone();
+    let used = Arc::new(AtomicBool::new(false));
+    let used2 = used.clone();
     let svc = service_fn(move |req: Request<Incoming>| {
+        used2.store(true, Relaxed);
         let ctx = ctx.clone();
         async move { Ok::<_, std::convert::Infallible>(handle(&ctx, req, peer, entry).await) }
     });
@@ -218,7 +239,23 @@ async fn connection(
         .timer(TokioTimer::new())
         .max_concurrent_streams(128)
         .keep_alive_interval(Duration::from_secs(30));
-    _ = b.serve_connection_with_upgrades(TokioIo::new(io), svc).await;
+    let c = b.serve_connection_with_upgrades(TokioIo::new(io), svc);
+    tokio::pin!(c);
+    tokio::select! {
+        _ = c.as_mut() => {}
+        // Finishes the requests that are under way, then closes.
+        () = stopping.cancelled() => {
+            // Somebody who has just connected is about to ask for something.
+            if !used.load(Relaxed) {
+                tokio::select! {
+                    _ = c.as_mut() => return,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+            c.as_mut().graceful_shutdown();
+            _ = c.await;
+        }
+    }
 }
 
 fn page(status: StatusCode, title: &str, text: &str) -> Response<Body> {
@@ -299,7 +336,12 @@ async fn handle(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: IpAddr, entry: Ent
         return panel(ctx, req, visitor).await;
     }
 
-    let Some(route) = ctx.routes.load().get(&host).cloned() else {
+    let route = {
+        let routes = ctx.routes.load();
+        let found = routes.get(&host).or_else(|| routes.get(&format!("*.{}", host.split_once('.')?.1)));
+        found.cloned()
+    };
+    let Some(route) = route else {
         return page(
             StatusCode::NOT_FOUND,
             "Nothing here yet",
@@ -335,9 +377,29 @@ async fn handle(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: IpAddr, entry: Ent
                     return page(StatusCode::FORBIDDEN, "Blocked", "This request is not allowed.");
                 }
             }
-            let path = path.to_owned();
+            let (path, agent) = (path.to_owned(), ua.to_owned());
+            let text = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+            // Browsers say when they only fetch a page for a script, a frame or in advance.
+            let page = req.method() == Method::GET && matches!(text("sec-fetch-dest").as_str(), "" | "document") && !text("sec-purpose").contains("prefetch");
+            let (referrer, country) = (text("referer"), if visitor.direct { String::new() } else { text("cf-ipcountry") });
+            let start = std::time::Instant::now();
             let r = forward(ctx, &app, req, ip, &host, entry == Entry::Https).await;
-            ctx.shield.observe(ip, app.preset, &path, r.status().as_u16());
+            let status = r.status().as_u16();
+            ctx.shield.observe(ip, app.preset, &path, status);
+            let kind = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            ctx.stats.record(&Hit {
+                app: &app.app_id,
+                ip,
+                host: &host,
+                path: &path,
+                agent: &agent,
+                referrer: &referrer,
+                country: &country,
+                status,
+                millis: start.elapsed().as_millis().try_into().unwrap_or(u32::MAX),
+                page: page && (status == 304 || status < 300 && kind.starts_with("text/html")),
+                endless: status == 101 || kind.starts_with("text/event-stream"),
+            });
             r
         }
     }
@@ -439,7 +501,7 @@ async fn forward(
     strip_hop_by_hop(res.headers_mut());
     let (mut p, b) = res.into_parts();
     p.version = Version::default();
-    Response::from_parts(p, Body::new(Guarded(b, guard)))
+    Response::from_parts(p, Body::new(Guarded { body: b, _guard: guard, sent: app.sent.clone() }))
 }
 
 /// Waits until requests to a replaced container are finished.

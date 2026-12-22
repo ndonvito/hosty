@@ -32,7 +32,7 @@ struct Password {
     current: String,
     new: String,
 }
-async fn confirm_password(ctx: &Ctx, user: &User, given: String) -> Result<(), ApiError> {
+pub async fn confirm_password(ctx: &Ctx, user: &User, given: String) -> Result<(), ApiError> {
     if given.len() > 200 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "that password is too long".into()));
     }
@@ -133,7 +133,7 @@ async fn project_create(State(ctx): Cx, Admin(_): Admin, Json(b): Json<Name>) ->
     let i = id.clone();
     ctx.db
         .write(move |c| {
-            c.execute("INSERT INTO projects VALUES (?,?,?)", params![i, name, now()])?;
+            c.execute("INSERT INTO projects(id,name,created_at) VALUES (?,?,?)", params![i, name, now()])?;
             Ok(())
         })
         .await?;
@@ -154,6 +154,8 @@ async fn project_delete(State(ctx): Cx, Admin(_): Admin, Path(id): Path<String>)
         .write(move |c| {
             let n: i64 = c.query_row("SELECT count(*) FROM apps WHERE project_id=?", [&id], |r| r.get(0))?;
             ensure!(n == 0, "delete the project's apps first");
+            let n: i64 = c.query_row("SELECT count(*) FROM databases WHERE project_id=?", [&id], |r| r.get(0))?;
+            ensure!(n == 0, "delete the project's databases first");
             c.execute("DELETE FROM projects WHERE id=?", [id])?;
             Ok(())
         })
@@ -163,7 +165,10 @@ async fn project_delete(State(ctx): Cx, Admin(_): Admin, Path(id): Path<String>)
 
 // --- Git connections ---
 
-async fn git_list(State(ctx): Cx, _: Viewer) -> Out {
+async fn git_list(State(ctx): Cx, Viewer(u): Viewer) -> Out {
+    if u.projects.is_some() {
+        return Ok(Json(json!([])));
+    }
     let v = ctx
         .db
         .read(|c| {
@@ -213,7 +218,8 @@ async fn git_delete(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Vis
     audit(&ctx, &u, &v, "removed Git connection", &id).await?;
     ok()
 }
-async fn repos(State(ctx): Cx, _: Deployer, Path(id): Path<String>) -> Out {
+async fn repos(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
+    whole(&u)?;
     Ok(Json(json!(git::repositories(&ctx, &id).await?)))
 }
 #[derive(Deserialize)]
@@ -221,7 +227,8 @@ struct Branches {
     url: String,
     source_id: Option<String>,
 }
-async fn branches(State(ctx): Cx, _: Deployer, Json(b): Json<Branches>) -> Out {
+async fn branches(State(ctx): Cx, Deployer(u): Deployer, Json(b): Json<Branches>) -> Out {
+    whole(&u)?;
     let url = git::check_url(&b.url)?;
     let login = git::login(&ctx, b.source_id.as_deref(), &url).await?;
     Ok(Json(json!(git::branches(&url, login.as_ref()).await?)))
@@ -247,8 +254,8 @@ async fn github_manifest(State(ctx): Cx, Admin(u): Admin, Json(b): Json<Origin>)
             "redirect_url": format!("{o}/api/git/github/callback"),
             "setup_url": format!("{o}/settings/git"),
             "public": false,
-            "default_permissions": {"contents": "read", "metadata": "read"},
-            "default_events": ["push"],
+            "default_permissions": {"contents": "read", "metadata": "read", "pull_requests": "read"},
+            "default_events": ["push", "pull_request"],
         }
     })))
 }
@@ -268,7 +275,8 @@ async fn github_callback(State(ctx): Cx, Admin(u): Admin, Query(q): Query<Callba
 
 // --- Protection ---
 
-async fn shield_get(State(ctx): Cx, _: Viewer) -> Out {
+async fn shield_get(State(ctx): Cx, Viewer(u): Viewer) -> Out {
+    whole(&u)?;
     use std::sync::atomic::Ordering::Relaxed;
     let lists: shield::Lists = match ctx.db.setting("shield_lists").await? {
         Some(s) => serde_json::from_str(&s).context("stored lists are damaged")?,
@@ -291,14 +299,16 @@ async fn shield_put(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Vis
     audit(&ctx, &u, &v, "changed protection lists", "").await?;
     ok()
 }
-async fn unban(State(ctx): Cx, _: Deployer, Path(ip): Path<std::net::IpAddr>) -> Out {
+async fn unban(State(ctx): Cx, Deployer(u): Deployer, Path(ip): Path<std::net::IpAddr>) -> Out {
+    whole(&u)?;
     ctx.shield.unban(ip);
     ok()
 }
 
 // --- Server ---
 
-async fn server(State(ctx): Cx, _: Viewer) -> Out {
+async fn server(State(ctx): Cx, Viewer(u): Viewer) -> Out {
+    whole(&u)?;
     let panel = ctx.db.setting("panel_domain").await?.unwrap_or_default();
     let p = panel.clone();
     let error: Option<String> = ctx
@@ -335,7 +345,8 @@ async fn server_put(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Vis
     audit(&ctx, &u, &v, "changed panel domain", &host).await?;
     ok()
 }
-async fn metrics(State(ctx): Cx, _: Viewer) -> Out {
+async fn metrics(State(ctx): Cx, Viewer(u): Viewer) -> Out {
+    whole(&u)?;
     Ok(Json(json!(crate::monitor::server(&ctx.cfg.data_dir))))
 }
 async fn audit_list(State(ctx): Cx, _: Admin) -> Out {

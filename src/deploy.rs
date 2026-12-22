@@ -2,10 +2,11 @@
 use crate::{
     Ctx,
     build::{self, Log},
-    crypto,
+    cloudflare, compose, crypto,
     db::{self, now},
     docker::RunSpec,
     git,
+    notify::{self, Event},
     proxy::{self, AppRoute, Route, Target},
     shield::Preset,
 };
@@ -52,6 +53,12 @@ pub struct App {
     pub mem_limit_mb: Option<i64>,
     pub shield: String,
     pub strategy: String,
+    #[serde(skip)]
+    pub compose: String,
+    pub service: String,
+    pub previews: bool,
+    pub parent_id: Option<String>,
+    pub pr: Option<i64>,
     pub desired: String,
     pub container_id: Option<String>,
     pub live_port: Option<u16>,
@@ -86,6 +93,11 @@ impl App {
             mem_limit_mb: r.get("mem_limit_mb")?,
             shield: r.get("shield")?,
             strategy: r.get("strategy")?,
+            compose: r.get("compose")?,
+            service: r.get("service")?,
+            previews: r.get("previews")?,
+            parent_id: r.get("parent_id")?,
+            pr: r.get("pr")?,
             desired: r.get("desired")?,
             container_id: r.get("container_id")?,
             live_port: r.get("live_port")?,
@@ -240,11 +252,15 @@ async fn execute(ctx: &Arc<Ctx>, id: &str, app_id: &str, cancel: &CancellationTo
     }
     .await;
     _ = tokio::fs::remove_dir_all(&work).await;
+    let i = id.to_owned();
+    let about = ctx.db.read(move |c| Ok(c.query_row("SELECT a.name,d.commit_msg FROM deployments d JOIN apps a ON a.id=d.app_id WHERE d.id=?", [i], |r| Ok((r.get(0)?, r.get(1)?)))?));
+    let (name, message): (String, String) = about.await.unwrap_or_default();
     let saved = match result {
         Ok(()) => {
             if let Err(e) = prune_images(ctx, app_id).await {
                 tracing::warn!("cannot remove old images: {e:#}");
             }
+            notify::send(ctx, Event::Deployed, &format!("{name} was deployed"), &message);
             Ok(())
         }
         Err(_) if cancel.is_cancelled() => finish(ctx, id, "canceled", "", "").await,
@@ -254,6 +270,7 @@ async fn execute(ctx: &Arc<Ctx>, id: &str, app_id: &str, cancel: &CancellationTo
             let error = format!("{e:#}");
             let hint = e.downcast_ref::<Hinted>().map_or_else(|| build::hint(&text[start..]).to_owned(), |h| h.hint.clone());
             tracing::warn!("deployment {id} failed: {error}");
+            notify::send(ctx, Event::DeployFailed, &format!("Deploying {name} failed"), &format!("{error}\n{hint}\n{message}"));
             finish(ctx, id, "failed", &error, &hint).await
         }
     };
@@ -307,6 +324,9 @@ async fn pipeline(ctx: &Arc<Ctx>, id: &str, app_id: &str, work: &std::path::Path
         port: app.port,
         health_path: app.health_path.clone(),
     };
+    if compose::is(&app) {
+        return release_compose(ctx, id, &app, &current, log, cancel).await;
+    }
     let snap;
     if let Some((image, stored, sha, msg)) = rollback {
         log.step(if reason == APPLY { "Applying the new settings" } else { "Rolling back to an earlier version" }).await;
@@ -352,16 +372,19 @@ async fn save_commit(ctx: &Ctx, id: &str, sha: String, msg: String) -> Result<()
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn build_from_git(ctx: &Ctx, id: &str, app: &App, snap: &Snapshot, tag: &str, work: &std::path::Path, log: &Log, cancel: &CancellationToken) -> Result<()> {
+async fn build_turn<'a>(ctx: &'a Ctx, id: &str, log: &Log, cancel: &CancellationToken) -> Result<tokio::sync::SemaphorePermit<'a>> {
     step(ctx, id, "wait").await?;
     if ctx.build_slot.available_permits() == 0 {
         log.step("Waiting for another build to finish").await;
     }
-    let _slot = tokio::select! {
-        s = ctx.build_slot.acquire() => s?,
+    tokio::select! {
+        s = ctx.build_slot.acquire() => Ok(s?),
         () = cancel.cancelled() => bail!("canceled"),
-    };
+    }
+}
+
+/// Downloads the app's branch into `work`/src.
+async fn checkout(ctx: &Ctx, id: &str, app: &App, work: &std::path::Path, log: &Log, cancel: &CancellationToken) -> Result<std::path::PathBuf> {
     step(ctx, id, "clone").await?;
     log.step(&format!("Downloading {} ({})", app.repo_url, app.branch)).await;
     tokio::fs::create_dir_all(work).await?;
@@ -379,7 +402,13 @@ async fn build_from_git(ctx: &Ctx, id: &str, app: &App, snap: &Snapshot, tag: &s
     let (sha, msg) = git::head(&src).await?;
     log.line(&format!("{} {msg}", &sha[..sha.len().min(8)])).await;
     save_commit(ctx, id, sha, msg).await?;
+    Ok(src)
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn build_from_git(ctx: &Ctx, id: &str, app: &App, snap: &Snapshot, tag: &str, work: &std::path::Path, log: &Log, cancel: &CancellationToken) -> Result<()> {
+    let _slot = build_turn(ctx, id, log, cancel).await?;
+    let src = checkout(ctx, id, app, work, log, cancel).await?;
     step(ctx, id, "build").await?;
     build::image(
         &build::Request {
@@ -404,6 +433,55 @@ async fn build_from_git(ctx: &Ctx, id: &str, app: &App, snap: &Snapshot, tag: &s
 
 pub fn network(project: &str) -> String {
     format!("hosty-{project}")
+}
+
+/// Compose replaces the services itself, so there is no way back to the
+/// version before other than deploying it again.
+async fn release_compose(ctx: &Arc<Ctx>, id: &str, app: &App, snap: &Snapshot, log: &Log, cancel: &CancellationToken) -> Result<()> {
+    let _slot = build_turn(ctx, id, log, cancel).await?;
+    if app.source_kind == "git" {
+        let dir = compose::dir(ctx, &app.id);
+        let work = ctx.cfg.data_dir.join("builds").join(id);
+        let src = checkout(ctx, id, app, &work, log, cancel).await?;
+        tokio::fs::create_dir_all(dir.join("src")).await?;
+        // Updates the files in place: services may keep their own data in between.
+        let mut c = tokio::process::Command::new("cp");
+        c.args(["-a", "--no-target-directory", "--remove-destination"]).arg(&src).arg(dir.join("src"));
+        build::run(c, log, cancel).await?;
+    }
+    step(ctx, id, "build").await?;
+    log.step("Starting the services").await;
+    let (container, port) = compose::up(ctx, app, &snap.env, log, cancel).await?;
+    step(ctx, id, "check").await?;
+    log.step("Waiting until it answers").await;
+    let expected = port.unwrap_or(3000);
+    let limit = Duration::from_secs(app.health_timeout.clamp(5, 900));
+    let healthy = tokio::select! {
+        r = healthy(ctx, &container, expected, port.is_some(), &app.health_path, limit) => r,
+        () = cancel.cancelled() => Err(anyhow!("canceled")),
+    };
+    if healthy.is_err() {
+        log.line("--- last output of the service ---").await;
+        let mut out = ctx.docker.logs(&container, 60, false);
+        while let Some(l) = out.next().await {
+            log.line(&l).await;
+        }
+    }
+    // Even an unhealthy service is the one that runs now.
+    let port = healthy.as_ref().copied().unwrap_or(expected);
+    let (a, d, good) = (app.id.clone(), id.to_owned(), healthy.is_ok());
+    ctx.db
+        .write(move |c| {
+            c.execute("UPDATE apps SET container_id=?,live_port=?,live_deployment=?,desired='running' WHERE id=?", params![container, port, d, a])?;
+            c.execute("UPDATE deployments SET status='superseded' WHERE app_id=? AND status='live'", [&a])?;
+            if good {
+                c.execute("UPDATE deployments SET status='live',step='',finished_at=? WHERE id=?", params![now(), d])?;
+            }
+            Ok(())
+        })
+        .await?;
+    healthy?;
+    refresh_routes(ctx).await
 }
 
 /// Starts the new container and moves traffic to it. On any failure the
@@ -437,6 +515,7 @@ async fn release(ctx: &Arc<Ctx>, id: &str, app: &App, snap: &Snapshot, image: &s
         app: app.id.clone(),
         deployment: id.into(),
         volumes,
+        ..Default::default()
     };
     let recreate = match app.strategy.as_str() {
         "rolling" => false,
@@ -636,15 +715,25 @@ pub async fn refresh_routes(ctx: &Ctx) -> Result<()> {
         })
         .await?;
     let mut by_app = HashMap::new();
+    let mut pids = HashMap::new();
     for a in apps {
         let mut addr = None;
         let mut counter = Arc::new(AtomicUsize::new(0));
         if let (Some(cid), Some(port)) = (&a.container_id, a.live_port) {
             match ctx.docker.inspect(cid).await {
-                Ok(s) => addr = s.filter(|s| s.running).and_then(|s| Some(SocketAddr::new(s.ip?, port))),
+                Ok(s) => {
+                    let s = s.filter(|s| s.running);
+                    if let Some(pid) = s.as_ref().and_then(|s| s.pid) {
+                        pids.insert(a.id.clone(), pid);
+                    }
+                    addr = s.and_then(|s| Some(SocketAddr::new(s.ip?, port)));
+                }
                 Err(e) => {
                     // Docker is restarting: keep the last known address.
                     tracing::warn!("cannot inspect {}: {e:#}", a.slug);
+                    if let Some(p) = ctx.pids().get(&a.id) {
+                        pids.insert(a.id.clone(), *p);
+                    }
                     addr = ctx.routes.load().values().find_map(|r| match &r.target {
                         Target::App(x) if x.app_id == a.id => x.addr,
                         _ => None,
@@ -662,6 +751,7 @@ pub async fn refresh_routes(ctx: &Ctx) -> Result<()> {
             addr,
             preset: Preset::parse(&a.shield),
             in_flight: counter,
+            sent: ctx.stats.sent(&a.id),
         };
         by_app.insert(a.id, Arc::new(route));
     }
@@ -679,6 +769,7 @@ pub async fn refresh_routes(ctx: &Ctx) -> Result<()> {
         map.insert(p, Route { target: Target::Panel, https: true });
     }
     ctx.live().retain(|k, _| by_app.contains_key(k));
+    *ctx.pids() = pids;
     ctx.routes.store(Arc::new(map));
     Ok(())
 }
@@ -686,7 +777,8 @@ pub async fn refresh_routes(ctx: &Ctx) -> Result<()> {
 /// After a restart: ends interrupted deployments, removes leftovers and starts
 /// apps that should be running.
 pub async fn recover(ctx: &Ctx) -> Result<()> {
-    let apps = ctx
+    move_addresses(ctx).await?;
+    let mut apps = ctx
         .db
         .write(|c| {
             c.execute(
@@ -697,22 +789,61 @@ pub async fn recover(ctx: &Ctx) -> Result<()> {
         })
         .await?;
     _ = tokio::fs::remove_dir_all(ctx.cfg.data_dir.join("builds")).await;
-    let current: HashSet<_> = apps.iter().filter_map(|a| a.container_id.clone()).collect();
-    for c in ctx.docker.list().await? {
-        if !current.contains(&c.id) {
-            tracing::info!("removing a leftover container of app {}", c.app);
-            ctx.docker.remove(&c.id).await?;
+    let mut found = ctx.docker.list().await?;
+    // After going back to a restore point, an app can have a newer container than
+    // the database knows. It works, so keep it.
+    for a in apps.iter_mut().filter(|a| !compose::is(a) && a.container_id.as_ref().is_some_and(|c| !found.iter().any(|f| f.id == *c))) {
+        if let Some(f) = found.iter().find(|f| f.app == a.id && f.running) {
+            tracing::info!("{} continues with the container that is running", a.slug);
+            a.container_id = Some(f.id.clone());
+            let (id, c2) = (a.id.clone(), f.id.clone());
+            ctx.db.write(move |c| Ok(c.execute("UPDATE apps SET container_id=? WHERE id=?", params![c2, id])?)).await?;
         }
+    }
+    let current: HashSet<_> = apps.iter().filter_map(|a| a.container_id.clone()).collect();
+    found.retain(|c| !current.contains(&c.id));
+    for c in found {
+        tracing::info!("removing a leftover container of app {}", c.app);
+        ctx.docker.remove(&c.id).await?;
     }
     for a in apps.iter().filter(|a| a.desired == "running") {
         let Some(c) = &a.container_id else { continue };
-        if ctx.docker.inspect(c).await?.is_some_and(|s| !s.running)
-            && let Err(e) = ctx.docker.start(c).await
-        {
-            tracing::error!("cannot start {}: {e:#}", a.slug);
+        match ctx.docker.inspect(c).await? {
+            None => {
+                tracing::warn!("{} has no container any more, deploying it again", a.slug);
+                enqueue(ctx, &a.id, "container was missing", None).await?;
+            }
+            Some(s) if !s.running => {
+                let r = if compose::is(a) { compose::set_running(a, true).await } else { ctx.docker.start(c).await };
+                if let Err(e) = r {
+                    tracing::error!("cannot start {}: {e:#}", a.slug);
+                }
+            }
+            _ => {}
         }
     }
     refresh_routes(ctx).await
+}
+
+/// The free addresses contain the server's own, which can change, for example
+/// when a backup is restored on another server.
+async fn move_addresses(ctx: &Ctx) -> Result<()> {
+    let end = |ip: &str| format!(".{}.sslip.io", ip.replace([':', '.'], "-"));
+    let (ip, old) = (ctx.cfg.public_ip.clone(), ctx.db.setting("public_ip").await?);
+    if old.as_ref() == Some(&ip) {
+        return Ok(());
+    }
+    ctx.db
+        .write(move |c| {
+            if let Some(o) = old {
+                c.execute(
+                    "UPDATE OR IGNORE domains SET host=replace(host,?1,?2) WHERE host LIKE '%'||?1",
+                    params![end(&o), end(&ip)],
+                )?;
+            }
+            db::set_setting(c, "public_ip", &ip)
+        })
+        .await
 }
 
 /// Containers get a new address when they restart. Follow Docker's events, and
@@ -735,7 +866,9 @@ pub async fn watch(ctx: Arc<Ctx>) {
 
 pub async fn set_running(ctx: &Ctx, app: &App, run: bool) -> Result<()> {
     let c = app.container_id.as_ref().context("deploy the app first")?;
-    if run {
+    if compose::is(app) {
+        compose::set_running(app, run).await?;
+    } else if run {
         ctx.docker.start(c).await?;
     } else {
         ctx.docker.stop(c).await?;
@@ -752,6 +885,11 @@ pub async fn set_running(ctx: &Ctx, app: &App, run: bool) -> Result<()> {
 
 /// Deletes an app. Its volumes stay on the server unless `with_data` is set.
 pub async fn delete(ctx: &Ctx, app: &App, with_data: bool) -> Result<()> {
+    let parent = app.id.clone();
+    for p in ctx.db.read(move |c| db::rows(c, "SELECT * FROM apps WHERE parent_id=?", [parent], App::from_row)).await? {
+        Box::pin(delete(ctx, &p, true)).await?;
+    }
+    cloudflare::forget(ctx, &app.id).await?;
     let id = app.id.clone();
     let (images, volumes, deployments): (Vec<String>, Vec<String>, Vec<(String, String)>) = ctx
         .db
@@ -759,6 +897,9 @@ pub async fn delete(ctx: &Ctx, app: &App, with_data: bool) -> Result<()> {
             let i = db::rows(c, "SELECT image FROM deployments WHERE app_id=? AND image<>''", [&id], |r| r.get(0))?;
             let v = db::rows(c, "SELECT docker_name FROM volumes WHERE app_id=?", [&id], |r| r.get(0))?;
             let d = db::rows(c, "SELECT id,status FROM deployments WHERE app_id=?", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            c.execute("DELETE FROM certs WHERE host IN (SELECT host FROM domains WHERE app_id=?)", [&id])?;
+            c.execute("DELETE FROM backup_plans WHERE kind='volume' AND target IN (SELECT docker_name FROM volumes WHERE app_id=?)", [&id])?;
+            c.execute("DELETE FROM metrics WHERE target=?", [&id])?;
             c.execute("DELETE FROM apps WHERE id=?", [&id])?;
             Ok((i, v, d))
         })
@@ -770,6 +911,10 @@ pub async fn delete(ctx: &Ctx, app: &App, with_data: bool) -> Result<()> {
         _ = tokio::fs::remove_file(ctx.cfg.log_path(d)).await;
     }
     refresh_routes(ctx).await?;
+    ctx.stats.forget(&app.id);
+    if compose::is(app) {
+        compose::down(ctx, app, with_data).await?;
+    }
     for c in ctx.docker.list().await?.iter().filter(|c| c.app == app.id) {
         ctx.docker.remove(&c.id).await?;
     }

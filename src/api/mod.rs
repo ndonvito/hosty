@@ -1,6 +1,11 @@
 //! The control panel's HTTP interface.
 mod apps;
+mod data;
+mod server;
 mod settings;
+mod team;
+mod templates;
+mod terminal;
 #[cfg(test)]
 mod tests;
 
@@ -56,10 +61,21 @@ pub fn ok() -> Out {
 pub struct Viewer(#[allow(dead_code)] pub User);
 pub struct Deployer(pub User);
 pub struct Admin(pub User);
+/// For things that concern the whole server: refuses people who may only see
+/// some of its projects.
+pub fn whole(u: &User) -> Result<(), ApiError> {
+    if u.projects.is_some() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "you only have access to some projects".into()));
+    }
+    Ok(())
+}
+pub fn project(u: &User, id: &str) -> Result<(), ApiError> {
+    if u.may_see(id) { Ok(()) } else { Err(not_found()) }
+}
 
-async fn signed_in(parts: &Parts, ctx: &Ctx, need: Role) -> Result<User, ApiError> {
+async fn signed_in(headers: &HeaderMap, ctx: &Ctx, need: Role) -> Result<User, ApiError> {
     let denied = || ApiError(StatusCode::UNAUTHORIZED, "please sign in".into());
-    let token = cookie(&parts.headers).ok_or_else(denied)?.to_owned();
+    let token = cookie(headers).ok_or_else(denied)?.to_owned();
     let user = ctx.db.read(move |c| auth::session_user(c, &token)).await?.ok_or_else(denied)?;
     if user.role < need {
         return Err(ApiError(StatusCode::FORBIDDEN, "your role does not allow this".into()));
@@ -71,7 +87,7 @@ macro_rules! role_extractor {
         impl FromRequestParts<Arc<Ctx>> for $t {
             type Rejection = ApiError;
             async fn from_request_parts(p: &mut Parts, ctx: &Arc<Ctx>) -> Result<Self, ApiError> {
-                signed_in(p, ctx, Role::$t).await.map(Self)
+                signed_in(&p.headers, ctx, Role::$t).await.map(Self)
             }
         }
     };
@@ -113,7 +129,12 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .merge(apps::routes())
+        .merge(data::routes())
+        .merge(server::routes())
         .merge(settings::routes())
+        .merge(team::routes())
+        .merge(templates::routes())
+        .merge(terminal::routes())
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .fallback(assets)
         .layer(middleware::from_fn(protect))
@@ -210,6 +231,13 @@ pub fn check_password(p: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn check_email(e: &str) -> Result<String> {
+    let e = e.trim();
+    let good = e.len() < 200 && !e.contains(char::is_whitespace) && e.split_once('@').is_some_and(|(a, d)| !a.is_empty() && d.contains('.'));
+    ensure!(good, "enter a valid email address");
+    Ok(e.into())
+}
+
 #[derive(Deserialize)]
 struct Setup {
     token: String,
@@ -226,10 +254,7 @@ async fn setup(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, Jso
         ctx.logins.failed(v.ip);
         return Err(ApiError(StatusCode::FORBIDDEN, "that setup token is not right. On the server, run: sudo cat /var/lib/hosty/setup-token".into()));
     }
-    let email = b.email.trim().to_owned();
-    if !(email.len() < 200 && email.split_once('@').is_some_and(|(a, d)| !a.is_empty() && d.contains('.'))) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "enter a valid email address".into()));
-    }
+    let email = check_email(&b.email)?;
     check_password(&b.password)?;
     let hash = auth::hash_password(&b.password)?;
     let t = ctx
@@ -242,7 +267,7 @@ async fn setup(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, Jso
                 "INSERT INTO users(id,email,password_hash,role,created_at) VALUES (?,?,?,'admin',?)",
                 params![id, email, hash, now()],
             )?;
-            c.execute("INSERT INTO projects VALUES (?,'My project',?)", params![crypto::id(), now()])?;
+            c.execute("INSERT INTO projects(id,name,created_at) VALUES (?,'My project',?)", params![crypto::id(), now()])?;
             auth::create_session(c, &id)
         })
         .await?;
@@ -336,12 +361,15 @@ async fn logout(State(ctx): Cx, headers: HeaderMap) -> Result<Response, ApiError
     Ok((set_cookie("", 0), Json(json!({"ok": true}))).into_response())
 }
 
-pub async fn projects(ctx: &Ctx) -> Result<Vec<Value>> {
-    ctx.db
+pub async fn projects(ctx: &Ctx, u: &User) -> Result<Vec<Value>> {
+    let mut all = ctx
+        .db
         .read(|c| {
             db::rows(c, "SELECT id,name FROM projects ORDER BY created_at", [], |r| {
                 Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?}))
             })
         })
-        .await
+        .await?;
+    all.retain(|p| p["id"].as_str().is_some_and(|i| u.may_see(i)));
+    Ok(all)
 }

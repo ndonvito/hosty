@@ -1,0 +1,282 @@
+//! Everything that happens on a clock: samples, cron jobs, backups, alerts and
+//! cleaning up.
+use crate::{
+    Ctx, backups, cron,
+    db::{self, now},
+    monitor,
+    notify::{self, Event},
+    stats, upgrade,
+};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, params};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+const KEEP_METRICS: i64 = 7 * 86400;
+
+#[derive(Default)]
+struct Memory {
+    /// CPU time at the last sample: microseconds, or (busy, all) ticks.
+    cpu: HashMap<String, (i64, u64)>,
+    server_cpu: Option<(u64, u64)>,
+    /// How many minutes in a row an app has been down.
+    down: HashMap<String, u32>,
+    disk_full: bool,
+}
+
+pub async fn run(ctx: Arc<Ctx>) {
+    if let Err(e) = ctx.stats.load(&ctx).await {
+        tracing::error!("cannot load the statistics: {e:#}");
+    }
+    let mut m = Memory::default();
+    let mut last = now();
+    let mut started = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs((60 - now().rem_euclid(60)).max(1) as u64)).await;
+        let at = now();
+        // A step can fail, for example while Docker restarts, without holding up the others.
+        for (what, r) in [
+            ("save statistics", ctx.stats.flush(&ctx).await),
+            ("measure usage", sample(&ctx, &mut m, at).await),
+            ("check apps", alerts(&ctx, &mut m).await),
+            ("start cron jobs", crons(&ctx, last, at).await),
+            ("start backups", plans(&ctx, at).await),
+        ] {
+            if let Err(e) = r {
+                tracing::warn!("cannot {what}: {e:#}");
+            }
+        }
+        if !started {
+            started = true;
+            upgrade::settle(&ctx).await;
+        }
+        if at.div_euclid(86400) != last.div_euclid(86400)
+            && let Err(e) = tidy(&ctx).await
+        {
+            tracing::warn!("cannot clean up: {e:#}");
+        }
+        last = at;
+    }
+}
+
+/// Stores one row per running container and one for the server.
+async fn sample(ctx: &Ctx, m: &mut Memory, at: i64) -> Result<()> {
+    let s = monitor::server(&ctx.cfg.data_dir);
+    let mut rows: Vec<(String, f64, i64, i64)> = vec![];
+    if let (Some(cpu), Some(memory)) = (s.cpu, s.memory) {
+        if let Some(b) = m.server_cpu.filter(|b| cpu.1 > b.1) {
+            let busy = cpu.0.saturating_sub(b.0) as f64 / (cpu.1 - b.1) as f64;
+            rows.push(("server".into(), busy * 100., memory.0 as i64, s.disk.map_or(0, |d| d.0 as i64)));
+        }
+        m.server_cpu = Some(cpu);
+    }
+    let mut pids = ctx.pids().clone();
+    let databases = ctx.db.read(|c| db::rows(c, "SELECT id,container_id FROM databases WHERE container_id IS NOT NULL AND desired='running'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))).await?;
+    for (id, container) in databases {
+        if let Some(pid) = ctx.docker.inspect(&container).await?.filter(|s| s.running).and_then(|s| s.pid) {
+            pids.insert(id, pid);
+        }
+    }
+    m.cpu.retain(|k, _| pids.contains_key(k));
+    for (id, pid) in pids {
+        let u = monitor::container(pid);
+        let (Some(cpu), Some(memory)) = (u.cpu_usec, u.memory) else { continue };
+        // Percent of one core. The total starts again with a new container.
+        if let Some((t, before)) = m.cpu.insert(id.clone(), (at, cpu)).filter(|(t, b)| *t < at && *b <= cpu) {
+            rows.push((id, (cpu - before) as f64 / (at - t) as f64 / 10_000., memory as i64, 0));
+        }
+    }
+    ctx.db
+        .write(move |c| {
+            let mut s = c.prepare_cached("INSERT OR REPLACE INTO metrics VALUES (?,?,?,?,?)")?;
+            for (id, cpu, memory, disk) in rows {
+                s.execute(params![id, at - at.rem_euclid(60), cpu, memory, disk])?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+async fn alerts(ctx: &Ctx, m: &mut Memory) -> Result<()> {
+    let apps: Vec<(String, String)> = ctx
+        .db
+        .read(|c| {
+            db::rows(
+                c,
+                "SELECT id,name FROM apps a WHERE desired='running' AND container_id IS NOT NULL AND NOT EXISTS
+                 (SELECT 1 FROM deployments WHERE app_id=a.id AND status='running')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .await?;
+    let up = ctx.pids().keys().cloned().collect::<HashSet<_>>();
+    m.down.retain(|id, _| apps.iter().any(|a| a.0 == *id));
+    for (id, name) in apps {
+        if up.contains(&id) {
+            if m.down.remove(&id).is_some_and(|n| n >= 2) {
+                notify::send(ctx, Event::Down, &format!("{name} is running again"), "");
+            }
+            continue;
+        }
+        let n = m.down.entry(id).or_insert(0);
+        *n += 1;
+        if *n == 2 {
+            notify::send(ctx, Event::Down, &format!("{name} is down"), "The app stopped and did not come back by itself. Its log in hosty shows why.");
+        }
+    }
+    if let Some((used, all)) = monitor::server(&ctx.cfg.data_dir).disk.filter(|d| d.1 > 0) {
+        let part = used * 100 / all;
+        if part >= 90 && !m.disk_full {
+            m.disk_full = true;
+            notify::send(ctx, Event::Server, "The server's disk is almost full", &format!("{part}% is in use. Builds, databases and backups fail when it is full."));
+            clean(ctx).await?;
+        } else if part < 85 {
+            m.disk_full = false;
+        }
+    }
+    Ok(())
+}
+
+pub async fn clean(ctx: &Ctx) -> Result<i64> {
+    let _slot = ctx.build_slot.acquire().await?;
+    ctx.docker.clean().await
+}
+
+async fn crons(ctx: &Arc<Ctx>, last: i64, at: i64) -> Result<()> {
+    let all: Vec<(String, String)> = ctx
+        .db
+        .read(|c| {
+            db::rows(
+                c,
+                "SELECT c.id,c.schedule FROM crons c JOIN apps a ON a.id=c.app_id WHERE c.enabled=1 AND c.running=0 AND a.desired='running' AND a.container_id IS NOT NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .await?;
+    // After a pause, such as a sleeping laptop, missed minutes are skipped.
+    let since = last.max(at - 120);
+    for (id, schedule) in all {
+        if cron::Schedule::parse(&schedule).ok().and_then(|s| s.next(since)).is_some_and(|n| n <= at) {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = run_cron(&ctx, &id).await {
+                    tracing::warn!("cron job failed: {e:#}");
+                }
+            });
+        }
+    }
+    Ok(())
+}
+/// Runs a cron job inside its app's container.
+pub async fn run_cron(ctx: &Ctx, id: &str) -> Result<()> {
+    let i = id.to_owned();
+    let (container, command) = ctx
+        .db
+        .write(move |c| {
+            let n = c.execute("UPDATE crons SET running=1,last_run=? WHERE id=? AND running=0", params![now(), i])?;
+            ensure!(n == 1, "this job is still running");
+            Ok(c.query_row("SELECT a.container_id,c.command FROM crons c JOIN apps a ON a.id=c.app_id WHERE c.id=?", [i], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))?)
+        })
+        .await?;
+    let r = match container {
+        Some(c) => ctx.docker.exec(&c, &command, Duration::from_secs(3600)).await,
+        None => Err(anyhow::anyhow!("the app has not been deployed yet")),
+    };
+    let (code, out) = r.unwrap_or_else(|e| (-1, format!("{e:#}")));
+    let start = out.floor_char_boundary(out.len().saturating_sub(4000));
+    let (i, out) = (id.to_owned(), out[start..].to_owned());
+    ctx.db
+        .write(move |c| {
+            c.execute("UPDATE crons SET running=0,last_code=?,last_output=? WHERE id=?", params![code, out, i])?;
+            Ok(())
+        })
+        .await
+}
+
+async fn plans(ctx: &Arc<Ctx>, at: i64) -> Result<()> {
+    let all: Vec<(String, String, String, String, String, i64)> = ctx
+        .db
+        .read(|c| {
+            db::rows(c, "SELECT id,kind,target,place,schedule,max(last_run,created_at) FROM backup_plans", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+        })
+        .await?;
+    for (id, kind, target, place, schedule, last) in all {
+        // A backup missed while the server was off is made now.
+        if cron::Schedule::parse(&schedule)?.next(last).is_some_and(|n| n <= at) {
+            let i = id.clone();
+            ctx.db.write(move |c| Ok(c.execute("UPDATE backup_plans SET last_run=? WHERE id=?", params![at, i])?)).await?;
+            if let Err(e) = backups::start(ctx, &kind, &target, &place, &id).await {
+                tracing::warn!("cannot start a backup: {e:#}");
+                notify::send(ctx, Event::Backup, "A backup could not start", &format!("{e:#}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Once a day.
+async fn tidy(ctx: &Ctx) -> Result<()> {
+    let logs = ctx
+        .db
+        .write(|c| {
+            c.execute("DELETE FROM metrics WHERE at<?", [now() - KEEP_METRICS])?;
+            c.execute("DELETE FROM sessions WHERE expires_at<?", [now()])?;
+            c.execute("DELETE FROM invites WHERE expires_at<?", [now()])?;
+            stats::trim(c)?;
+            // The last 100 deployments of an app are plenty.
+            let old = db::rows(
+                c,
+                "SELECT id FROM (SELECT id,status,image,row_number() OVER (PARTITION BY app_id ORDER BY created_at DESC) n FROM deployments)
+                 WHERE n>100 AND image='' AND status NOT IN ('live','queued','running')",
+                [],
+                |r| r.get::<_, String>(0),
+            )?;
+            for id in &old {
+                c.execute("DELETE FROM deployments WHERE id=?", [id])?;
+            }
+            Ok(old)
+        })
+        .await?;
+    for id in logs {
+        _ = tokio::fs::remove_file(ctx.cfg.log_path(&id)).await;
+    }
+    ctx.db.optimize().await?;
+    let freed = clean(ctx).await?;
+    if freed > 0 {
+        tracing::info!("cleaned up {} MB of old images and build data", freed / 1_000_000);
+    }
+    Ok(())
+}
+
+/// Samples for a chart: (time, CPU percent, memory, disk), at most 180 points.
+pub async fn history(ctx: &Ctx, target: String, hours: i64) -> Result<Vec<(i64, f64, i64, i64)>> {
+    let from = now() - hours.clamp(1, 168) * 3600;
+    let step = ((now() - from) / 180).max(60);
+    ctx.db
+        .read(move |c| {
+            db::rows(
+                c,
+                "SELECT at/?3*?3 t,avg(cpu),cast(avg(memory) AS INTEGER),max(disk) FROM metrics WHERE target=?1 AND at>=?2 GROUP BY t ORDER BY t",
+                params![target, from, step],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })
+        .await
+}
+
+/// Jobs that were running when hosty stopped.
+pub async fn recover(ctx: &Ctx) -> Result<()> {
+    ctx.db.write(|c| Ok(c.execute("UPDATE crons SET running=0,last_code=-1,last_output='hosty restarted while this ran' WHERE running=1", [])?)).await?;
+    Ok(())
+}
+pub async fn cron_app(ctx: &Ctx, id: &str) -> Result<String> {
+    let i = id.to_owned();
+    ctx.db.read(move |c| Ok(c.query_row("SELECT app_id FROM crons WHERE id=?", [i], |r| r.get(0)).optional()?)).await?.context("this job no longer exists")
+}

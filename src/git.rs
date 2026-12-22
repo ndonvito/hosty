@@ -330,6 +330,39 @@ pub fn parse_push(v: &Value) -> Option<Push> {
         files: files.filter(|f| !f.is_empty()),
     })
 }
+#[derive(Debug, PartialEq)]
+pub struct Pull {
+    pub repo: String,
+    pub number: i64,
+    pub branch: String,
+    pub base: String,
+    pub title: String,
+    pub open: bool,
+}
+/// A pull request that opened, changed or closed, from GitHub or Gitea. None
+/// when it comes from a fork: a stranger's code must never run here.
+pub fn parse_pull(v: &Value) -> Option<Pull> {
+    let p = v["pull_request"].as_object()?;
+    let open = match v["action"].as_str()? {
+        "opened" | "reopened" | "synchronize" | "synchronized" => true,
+        "closed" => false,
+        _ => return None,
+    };
+    let repo = v["repository"]["full_name"].as_str().filter(|r| !r.is_empty())?;
+    let head = &p["head"];
+    // Both the name and the id, so a renamed fork cannot pass as the original.
+    if head["repo"]["full_name"].as_str() != Some(repo) || head["repo"]["id"] != v["repository"]["id"] || head["repo"]["id"].is_null() {
+        return None;
+    }
+    Some(Pull {
+        repo: repo.into(),
+        number: v["number"].as_i64().or_else(|| p["number"].as_i64())?,
+        branch: head["ref"].as_str()?.into(),
+        base: p["base"]["ref"].as_str()?.into(),
+        title: p["title"].as_str().unwrap_or_default().into(),
+        open,
+    })
+}
 /// `watch` holds one path per line; empty means everything.
 pub fn touches(watch: &str, files: Option<&[String]>) -> bool {
     let mut w = watch.lines().map(|l| l.trim().trim_matches('/').trim_end_matches("/**").trim_end_matches("/*")).filter(|l| !l.is_empty()).peekable();
@@ -379,6 +412,22 @@ mod tests {
         assert!(parse_push(&json!({"ref":"refs/heads/x","deleted":true})).is_none());
         let bb = json!({"push":{"changes":[{"new":{"name":"dev"}}]},"repository":{"full_name":"a/b"}});
         assert_eq!(parse_push(&bb).unwrap().branch, "dev");
+    }
+    #[test]
+    fn pulls() {
+        let pr = |head: i64, action: &str| {
+            json!({"action": action, "number": 7, "repository": {"id": 1, "full_name": "me/site"}, "pull_request": {"title": "New", "base": {"ref": "main"},
+                "head": {"ref": "new", "repo": {"id": head, "full_name": "me/site"}}}})
+        };
+        let p = parse_pull(&pr(1, "opened")).unwrap();
+        assert_eq!((p.number, p.branch.as_str(), p.base.as_str(), p.open), (7, "new", "main", true));
+        assert!(!parse_pull(&pr(1, "closed")).unwrap().open);
+        assert!(parse_pull(&pr(2, "opened")).is_none() && parse_pull(&pr(1, "labeled")).is_none());
+        let mut fork = pr(1, "opened");
+        fork["pull_request"]["head"]["repo"]["full_name"] = json!("evil/site");
+        assert!(parse_pull(&fork).is_none());
+        fork["pull_request"]["head"]["repo"] = Value::Null;
+        assert!(parse_pull(&fork).is_none());
     }
     #[test]
     fn signatures() {

@@ -1,5 +1,10 @@
 //! TLS certificates: storage, selection by hostname, issuing and renewal.
-use crate::{Ctx, db::{self, now}, net};
+use crate::{
+    Ctx, cloudflare,
+    db::{self, now},
+    net,
+    notify::{self, Event},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::ArcSwap;
 use instant_acme::{
@@ -20,6 +25,7 @@ struct Cert {
     key: Arc<CertifiedKey>,
     /// When two thirds of the lifetime have passed.
     renew_at: i64,
+    until: i64,
 }
 
 #[derive(Debug)]
@@ -61,7 +67,14 @@ impl CertStore {
         })
     }
     pub fn has(&self, host: &str) -> bool {
-        self.by_host.load().contains_key(host)
+        self.by_host.load().contains_key(host) || self.has_wildcard(host)
+    }
+    fn has_wildcard(&self, host: &str) -> bool {
+        host.split_once('.').is_some_and(|(_, d)| self.by_host.load().contains_key(&format!("*.{d}")))
+    }
+    /// Fewer than ten days left.
+    fn expires_soon(&self, host: &str) -> bool {
+        self.by_host.load().get(host).is_some_and(|c| c.until < now() + 10 * 86400)
     }
     pub async fn reload(&self, ctx: &Ctx) -> Result<()> {
         let stored = ctx
@@ -80,7 +93,7 @@ impl CertStore {
                 .and_then(|k| certified(&cert, &k));
             match parsed {
                 Ok((key, from, to)) if to > now() => {
-                    map.insert(host, Cert { key: Arc::new(key), renew_at: from + (to - from) * 2 / 3 });
+                    map.insert(host, Cert { key: Arc::new(key), renew_at: from + (to - from) * 2 / 3, until: to });
                 }
                 Ok(_) => tracing::warn!("certificate for {host} has expired"),
                 Err(e) => tracing::error!("cannot load certificate for {host}: {e:#}"),
@@ -115,7 +128,7 @@ pub async fn run(ctx: Arc<Ctx>) {
             Ok(hosts) => {
                 for host in hosts {
                     let due = ctx.certs.by_host.load().get(&host).is_none_or(|c| c.renew_at < now());
-                    if due {
+                    if due && !ctx.certs.has_wildcard(&host) {
                         issue_and_record(&ctx, &host).await;
                     }
                 }
@@ -131,10 +144,17 @@ pub async fn run(ctx: Arc<Ctx>) {
 
 async fn issue_and_record(ctx: &Ctx, host: &str) {
     tracing::info!("requesting a certificate for {host}");
-    let result = match check_dns(ctx, host).await {
+    // Cloudflare can prove control through DNS, which works for wildcards and
+    // whatever the domain points to.
+    let ready = match cloudflare::zone_of(ctx, host.trim_start_matches("*.")).await {
+        Ok(Some(_)) => Ok(true),
+        _ if host.starts_with("*.") => Err(anyhow!("a wildcard certificate needs the domain's Cloudflare account. Connect it in the settings.")),
+        _ => check_dns(ctx, host).await.map(|()| false),
+    };
+    let result = match ready {
         // DNS is still wrong. Nothing was sent to Let's Encrypt, so try again soon.
         Err(e) => Err((e, false)),
-        Ok(()) => tokio::time::timeout(Duration::from_secs(180), issue(ctx, host))
+        Ok(dns) => tokio::time::timeout(Duration::from_secs(240), issue(ctx, host, dns))
             .await
             .unwrap_or_else(|_| Err(anyhow!("the certificate authority did not answer in time")))
             .map_err(|e| (e, true)),
@@ -165,6 +185,10 @@ async fn issue_and_record(ctx: &Ctx, host: &str) {
         Err((e, count)) => {
             tracing::warn!("certificate for {host} failed: {e:#}");
             let msg = format!("{e:#}");
+            // A certificate that still works, but not for long.
+            if ctx.certs.expires_soon(host) {
+                notify::send(ctx, Event::Server, &format!("The certificate of {host} cannot be renewed"), &msg);
+            }
             ctx.db
                 .write(move |c| {
                     c.execute(
@@ -232,6 +256,12 @@ async fn check_dns(ctx: &Ctx, host: &str) -> Result<()> {
     bail!("{host} points to {} instead of {}.", d.found.join(", "), d.expected)
 }
 
+fn builder(ctx: &Ctx) -> Result<instant_acme::AccountBuilder> {
+    Ok(match &ctx.cfg.acme_ca {
+        Some(p) => Account::builder_with_root(p)?,
+        None => Account::builder()?,
+    })
+}
 async fn account(ctx: &Ctx) -> Result<Account> {
     // Staging and production accounts are separate.
     let stored = ctx.db.setting("acme_account").await?;
@@ -239,10 +269,10 @@ async fn account(ctx: &Ctx) -> Result<Account> {
         let v: serde_json::Value = serde_json::from_str(&ctx.crypto.decrypt("acme", &s)?)?;
         if v["directory"] == ctx.cfg.acme_directory.as_str() {
             let creds: AccountCredentials = serde_json::from_value(v["credentials"].clone())?;
-            return Ok(Account::builder()?.from_credentials(creds).await?);
+            return Ok(builder(ctx)?.from_credentials(creds).await?);
         }
     }
-    let (account, creds) = Account::builder()?
+    let (account, creds) = builder(ctx)?
         .create(
             &NewAccount {
                 contact: &[],
@@ -260,16 +290,24 @@ async fn account(ctx: &Ctx) -> Result<Account> {
     Ok(account)
 }
 
-async fn issue(ctx: &Ctx, host: &str) -> Result<(String, String)> {
+async fn issue(ctx: &Ctx, host: &str, dns: bool) -> Result<(String, String)> {
     let account = account(ctx).await?;
     let ids = [Identifier::Dns(host.into())];
     let mut order = account.new_order(&NewOrder::new(&ids)).await?;
-    let mut tokens = vec![];
+    let (mut tokens, mut proofs) = (vec![], vec![]);
     let result = async {
         let mut auths = order.authorizations();
         while let Some(a) = auths.next().await {
             let mut a = a?;
             if a.status == AuthorizationStatus::Valid {
+                continue;
+            }
+            if dns {
+                let mut ch = a.challenge(ChallengeType::Dns01).context("the certificate authority offered no DNS check")?;
+                proofs.push(cloudflare::add_proof(ctx, host, &ch.key_authorization().dns_value()).await?);
+                // Cloudflare's own servers have a new record within seconds.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                ch.set_ready().await?;
                 continue;
             }
             let mut ch = a
@@ -299,6 +337,11 @@ async fn issue(ctx: &Ctx, host: &str) -> Result<(String, String)> {
         Ok((cert, key))
     }
     .await;
+    for p in proofs {
+        if let Err(e) = cloudflare::delete_record(ctx, &p).await {
+            tracing::warn!("cannot remove the DNS record of a finished check: {e:#}");
+        }
+    }
     let mut m = ctx.acme_tokens();
     for t in tokens {
         m.remove(&t);

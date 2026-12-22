@@ -97,7 +97,7 @@ async fn pump(r: Option<impl tokio::io::AsyncRead + Unpin>, log: &Log) {
 }
 
 /// Resolves a path inside the checkout; links that lead outside are refused.
-fn inside(root: &Path, rel: &str) -> Result<PathBuf> {
+pub fn inside(root: &Path, rel: &str) -> Result<PathBuf> {
     let root = root.canonicalize()?;
     let p = root
         .join(rel.trim_start_matches(['/', '\\']))

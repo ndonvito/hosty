@@ -4,9 +4,10 @@ use super::*;
 use crate::{
     config::Config,
     deploy,
-    docker::{Engine, Managed, RunSpec, Status},
+    docker::{Engine, Managed, RunSpec, Status, Terminal},
     proxy::{self, Entry},
 };
+use anyhow::bail;
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use std::{
@@ -108,7 +109,31 @@ impl Engine for Fake {
     }
     async fn list(&self) -> Result<Vec<Managed>> {
         let c = self.containers.lock().unwrap();
-        Ok(c.iter().map(|(id, c)| Managed { id: id.clone(), app: c.spec.app.clone() }).collect())
+        Ok(c.iter().filter(|(_, c)| c.spec.database.is_empty()).map(|(id, c)| Managed { id: id.clone(), app: c.spec.app.clone(), name: c.spec.name.clone(), running: c.running }).collect())
+    }
+    async fn databases(&self) -> Result<Vec<Managed>> {
+        let c = self.containers.lock().unwrap();
+        Ok(c.iter().filter(|(_, c)| !c.spec.database.is_empty()).map(|(id, c)| Managed { id: id.clone(), app: c.spec.database.clone(), name: c.spec.name.clone(), running: c.running }).collect())
+    }
+    async fn pause(&self, id: &str) -> Result<()> {
+        self.note(format!("pause {id}"));
+        Ok(())
+    }
+    async fn unpause(&self, id: &str) -> Result<()> {
+        self.note(format!("unpause {id}"));
+        Ok(())
+    }
+    async fn exec(&self, _: &str, command: &str, _: Duration) -> Result<(i64, String)> {
+        Ok((0, format!("ran {command}")))
+    }
+    async fn terminal(&self, _: &str) -> Result<Terminal> {
+        bail!("no terminal here")
+    }
+    async fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+        Ok(())
+    }
+    async fn clean(&self) -> Result<i64> {
+        Ok(0)
     }
     async fn exposed_ports(&self, _: &str) -> Result<Vec<u16>> {
         Ok(vec![80])
@@ -156,11 +181,12 @@ impl Server {
             panel: any,
             public_ip: "10.1.2.3".into(),
             acme_directory: "http://127.0.0.1:1/".into(),
-            build_memory_mb: 512,
-            build_cpus: 1.,
+            acme_ca: None,
+            cloudflare_api: "http://127.0.0.1:1".into(),
+            releases: "http://127.0.0.1:1".into(),
         };
         let docker = Arc::new(Fake::default());
-        let ctx = Arc::new(Ctx::new(cfg, docker.clone()).unwrap());
+        let ctx = Ctx::new(cfg, docker.clone()).unwrap();
         _ = ctx.router.set(router(ctx.clone()));
         ensure_setup_token(&ctx).await.unwrap();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -449,6 +475,295 @@ async fn input_is_checked() {
     s.ok("PUT", &format!("{p}/env"), json!({"KEY": "very-secret"})).await;
     let raw: String = s.ctx.db.read(|c| Ok(c.query_row("SELECT value FROM env_vars", [], |r| r.get(0))?)).await.unwrap();
     assert!(!raw.contains("very-secret"));
+}
+
+/// Every route is either listed here or refuses people without access.
+const OPEN: &[&str] = &["/api/state", "/api/setup", "/api/login", "/api/logout", "/api/invite", "/api/invite/accept", "/api/hooks/github", "/api/hooks/app/{id}", "/api/health"];
+/// Answers for anybody signed in, but only about their own account or projects.
+const FILTERED: &[&str] = &["/api/overview", "/api/analytics", "/api/engines", "/api/templates", "/api/git", "/api/account/password", "/api/account/totp"];
+fn all_routes() -> Vec<&'static str> {
+    [include_str!("mod.rs"), include_str!("apps.rs"), include_str!("data.rs"), include_str!("server.rs"), include_str!("settings.rs"), include_str!("team.rs"), include_str!("templates.rs"), include_str!("terminal.rs")]
+        .iter()
+        .flat_map(|f| f.split(".route(\"").skip(1).filter_map(|r| r.split('"').next()))
+        .collect()
+}
+
+#[tokio::test]
+async fn limited_people_reach_only_their_projects() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({"SECRET": "x"})).await;
+    s.wait(&d).await;
+    let hidden = s.ok("GET", "/api/overview", json!({})).await["projects"][0]["id"].clone();
+    let mine = s.ok("POST", "/api/projects", json!({"name": "Shared"})).await["id"].clone();
+    let database = s.ok("POST", "/api/databases", json!({"project_id": hidden, "name": "db", "engine": "postgres"})).await["id"].as_str().unwrap().to_owned();
+    s.ok("POST", &format!("/api/apps/{app}/volumes"), json!({"mount_path": "/data"})).await;
+    let info = s.ok("GET", &format!("/api/apps/{app}"), json!({})).await;
+    let volume = info["volumes"][0]["docker_name"].as_str().unwrap().to_owned();
+    let (vid, domain) = (info["volumes"][0]["id"].as_str().unwrap().to_owned(), info["domains"][0]["id"].as_str().unwrap().to_owned());
+    let owner = s.cookie.lock().unwrap().clone();
+
+    for role in ["viewer", "deployer"] {
+        *s.cookie.lock().unwrap() = owner.clone();
+        let email = format!("{role}@example.com");
+        let link = s.ok("POST", "/api/team/invites", json!({"email": email, "role": role, "projects": [mine]})).await;
+        let token = link["path"].as_str().unwrap().split('#').nth(1).unwrap().to_owned();
+        s.cookie.lock().unwrap().clear();
+        assert_eq!(s.ok("POST", "/api/invite", json!({"token": token})).await["email"], email);
+        s.ok("POST", "/api/invite/accept", json!({"token": token, "password": "battery staple"})).await;
+        assert_eq!(s.call("POST", "/api/invite/accept", json!({"token": token, "password": "battery staple"})).await.0, 404, "an invitation works once");
+
+        let o = s.ok("GET", "/api/overview", json!({})).await;
+        assert_eq!((o["projects"].as_array().unwrap().len(), &o["projects"][0]["id"]), (1, &mine));
+        assert!(o["apps"].as_array().unwrap().is_empty() && o["databases"].as_array().unwrap().is_empty());
+        assert_eq!(s.ok("GET", "/api/analytics", json!({})).await["total"]["requests"], 0);
+
+        // One body that fits every request, so that only access rules refuse it.
+        let body = json!({
+            "project_id": hidden, "name": "X", "names": [], "image": "nginx:1", "engine": "postgres", "kind": "volume", "target": volume, "schedule": "0 3 * * *", "keep": 3,
+            "command": "id", "host": "x.example.com", "mount_path": "/x", "database": database, "email": "z@example.com", "role": "viewer", "projects": null, "events": ["down"],
+            "token": "x", "panel_domain": "x.example.com", "origin": "https://x.example.com", "url": "https://x.example.com/a/b", "password": "correct horse", "to": "x", "secret": "x",
+            "endpoint": "https://x.example.com", "region": "auto", "bucket": "x", "key": "x", "current": "correct horse", "new": "correct horse", "allow": [], "block": [],
+        });
+        let mut tried = 0;
+        for route in all_routes().into_iter().filter(|r| !OPEN.contains(r) && !FILTERED.contains(r)) {
+            let path = route
+                .replace("{did}", &domain)
+                .replace("{vid}", &vid)
+                .replace("{cid}", "x")
+                .replace("{action}", if route.contains("databases") { "stop" } else { "deploy" })
+                .replace("{ip}", "1.2.3.4")
+                .replace("{email}", "z@example.com");
+            let id = if route.contains("databases") { &database } else if route.contains("deployments") { &d } else if route.contains("projects") { hidden.as_str().unwrap() } else { &app };
+            let mut path = path.replace("{id}", id);
+            if route == "/api/backups" {
+                path += &format!("?kind=volume&target={volume}");
+            }
+            if route.contains("callback") {
+                path += "?code=x&state=x";
+            }
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                let (st, v) = s.call(method, &path, if path.ends_with("/env") { json!({"A": "b"}) } else { body.clone() }).await;
+                assert!(matches!(st, 403..=405) || path.ends_with("terminal") && st == 400, "{role}: {method} {path} answered {st}: {v}");
+                tried += 1;
+            }
+        }
+        assert!(tried > 250, "{tried}");
+    }
+    *s.cookie.lock().unwrap() = owner;
+    s.ok("GET", &format!("/api/databases/{database}"), json!({})).await;
+    s.ok("GET", &format!("/api/apps/{app}"), json!({})).await;
+
+    // The last admin cannot lock everybody out, and access ends at once.
+    let team = s.ok("GET", "/api/team", json!({})).await;
+    let id = |e: &str| team["users"].as_array().unwrap().iter().find(|u| u["email"] == e).unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(s.call("PATCH", &format!("/api/team/{}", id("me@example.com")), json!({"role": "viewer"})).await.0, 400);
+    assert_eq!(s.call("DELETE", &format!("/api/team/{}", id("me@example.com")), json!({})).await.0, 400);
+    let removed = id("viewer@example.com");
+    s.ok("DELETE", &format!("/api/team/{removed}"), json!({})).await;
+    s.ok("POST", "/api/logout", json!({})).await;
+    assert_eq!(s.call("POST", "/api/login", json!({"email": "viewer@example.com", "password": "battery staple"})).await.0, 401);
+}
+
+#[tokio::test]
+async fn databases_start_connect_and_keep_their_data() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    let p = s.ok("GET", "/api/overview", json!({})).await["projects"][0]["id"].clone();
+    assert_eq!(s.call("POST", "/api/databases", json!({"project_id": p, "name": "x", "engine": "oracle"})).await.0, 400);
+    let id = s.ok("POST", "/api/databases", json!({"project_id": p, "name": "My Site!", "engine": "postgres"})).await["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/databases/{id}");
+    let ready = async || {
+        for _ in 0..200 {
+            let v = s.ok("GET", &path, json!({})).await;
+            if v["database"]["state"] == "ready" && v["up"] == true {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the database did not start")
+    };
+    let v = ready().await;
+    // The app already uses the name my-site on the same network.
+    let slug = v["database"]["slug"].as_str().unwrap().to_owned();
+    assert!(slug.starts_with("my-site-") && v.to_string().find("password").is_none());
+    let c = s.ok("GET", &format!("{path}/connection"), json!({})).await;
+    assert_eq!(c["url"], format!("postgres://app:{}@{slug}:5432/app", c["password"].as_str().unwrap()));
+    s.ok("POST", &format!("/api/apps/{app}/link"), json!({"database": id, "name": "DATABASE_URL"})).await;
+    assert_eq!(s.ok("GET", &format!("/api/apps/{app}/env"), json!({})).await["DATABASE_URL"], c["url"]);
+
+    // Changing the memory replaces the container but not the volume.
+    let volume = v["database"]["docker_volume"].clone();
+    s.ok("PATCH", &path, json!({"mem_limit_mb": 512})).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ready().await["database"]["docker_volume"], volume);
+    let run: Vec<_> = s.docker.running().into_iter().filter(|r| !r.database.is_empty()).collect();
+    assert_eq!((run.len(), run[0].memory_mb, run[0].publish), (1, Some(512), None));
+    assert_eq!(s.call("PATCH", &path, json!({"public_port": 80})).await.0, 400);
+    assert_eq!(s.call("DELETE", &format!("/api/projects/{}", p.as_str().unwrap()), json!({})).await.0, 400);
+
+    // A container that vanished comes back at the next start.
+    let c = s.docker.databases().await.unwrap()[0].id.clone();
+    s.docker.remove(&c).await.unwrap();
+    crate::databases::recover(&s.ctx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ready().await;
+    s.docker.history.lock().unwrap().clear();
+    s.ok("DELETE", &path, json!({})).await;
+    assert!(!s.docker.history.lock().unwrap().iter().any(|h| h.starts_with("remove volume")));
+    assert!(s.docker.databases().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pull_requests_get_previews() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({"V": "one"})).await;
+    s.wait(&d).await;
+    let a = app.clone();
+    s.ctx.db.write(move |c| Ok(c.execute("UPDATE apps SET source_kind='git',repo_url='http://127.0.0.1:1/me/site.git',branch='main' WHERE id=?", [a])?)).await.unwrap();
+    let secret = s.ok("GET", &format!("/api/apps/{app}/webhook"), json!({})).await["secret"].as_str().unwrap().to_owned();
+    let hook = async |action: &str, number: i64, fork: bool, base: &str| {
+        let head = json!({"ref": "feature", "repo": {"id": if fork { 2 } else { 1 }, "full_name": if fork { "evil/site" } else { "me/site" }}});
+        let b = json!({"action": action, "number": number, "repository": {"id": 1, "full_name": "me/site"}, "pull_request": {"title": "t", "base": {"ref": base}, "head": head}});
+        let r = s.web.post(format!("http://{}/api/hooks/app/{app}", s.http)).header("host", "10.1.2.3").header("x-gitlab-token", &secret).body(b.to_string()).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    };
+    let list = async || s.ok("GET", &format!("/api/apps/{app}"), json!({})).await["previews"].clone();
+    hook("opened", 1, false, "main").await;
+    assert_eq!(list().await, json!([]), "previews are off at first");
+    s.ok("PATCH", &format!("/api/apps/{app}"), json!({"previews": true})).await;
+    hook("opened", 1, true, "main").await;
+    hook("opened", 1, false, "dev").await;
+    assert_eq!(list().await, json!([]), "forks and other branches get none");
+    hook("opened", 1, false, "main").await;
+    hook("synchronize", 1, false, "main").await;
+    let l = list().await;
+    assert_eq!(l.as_array().unwrap().len(), 1);
+    let id = l[0]["id"].as_str().unwrap();
+    let p = s.ok("GET", &format!("/api/apps/{id}"), json!({})).await;
+    assert_eq!((&p["app"]["branch"], &p["app"]["auto_deploy"], &p["domains"][0]["host"]), (&json!("feature"), &json!(false), &json!("my-site-pr-1.10-1-2-3.sslip.io")));
+    assert_eq!(s.ok("GET", &format!("/api/apps/{id}/env"), json!({})).await["V"], "one");
+    for n in 2..9 {
+        hook("opened", n, false, "main").await;
+    }
+    assert_eq!(list().await.as_array().unwrap().len(), 5);
+    hook("closed", 1, false, "main").await;
+    assert_eq!(s.call("GET", &format!("/api/apps/{id}"), json!({})).await.0, 404);
+    s.ok("PATCH", &format!("/api/apps/{app}"), json!({"previews": false})).await;
+    assert_eq!(list().await, json!([]));
+}
+
+#[tokio::test]
+async fn only_admins_shape_compose_apps() {
+    let s = Server::new().await;
+    let p = s.ok("GET", "/api/overview", json!({})).await["projects"][0]["id"].clone();
+    let file = "services:\n  web:\n    image: nginx\n    volumes: ['/:/host']\n";
+    let new = json!({"project_id": p, "name": "Stack", "compose": file});
+    let (app, _) = s.app(json!({})).await;
+    let stack = s.ok("POST", "/api/apps", new.clone()).await["id"].as_str().unwrap().to_owned();
+    s.ctx.db.write(|c| Ok(c.execute("UPDATE users SET role='deployer'", [])?)).await.unwrap();
+    assert_eq!(s.call("POST", "/api/apps", new).await.0, 403);
+    assert_eq!(s.call("POST", "/api/apps", json!({"project_id": p, "name": "G", "repo_url": "https://x.com/a/b", "branch": "main", "build_type": "compose"})).await.0, 403);
+    for (id, body) in [(&stack, json!({"name": "other"})), (&stack, json!({"compose": file})), (&app, json!({"build_type": "compose"}))] {
+        assert_eq!(s.call("PATCH", &format!("/api/apps/{id}"), body).await.0, 403);
+    }
+    // A variable could end up in a folder that is mounted.
+    assert_eq!(s.call("PUT", &format!("/api/apps/{stack}/env"), json!({"A": "/"})).await.0, 403);
+}
+
+#[tokio::test]
+async fn visits_are_counted_and_jobs_run() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    s.ctx.stats.load(&s.ctx).await.unwrap();
+    for _ in 0..3 {
+        s.visit(HOST, "/shop?token=private").await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    s.ctx.stats.flush(&s.ctx).await.unwrap();
+    s.visit(HOST, "/shop").await;
+    s.ctx.stats.flush(&s.ctx).await.unwrap();
+    let r = s.ok("GET", &format!("/api/apps/{app}/analytics?days=1"), json!({})).await;
+    // reqwest sends no browser name, so these are robots.
+    assert_eq!((&r["total"]["requests"], &r["total"]["bots"], &r["total"]["views"], &r["total"]["s2"]), (&json!(4), &json!(4), &json!(0), &json!(4)));
+    assert!(r["total"]["bytes"].as_i64().unwrap() > 50 && r["timeline"].as_array().unwrap().len() == 24 && r["latency"]["p95"].is_number());
+    assert_eq!(r["deploys"].as_array().unwrap().len(), 1);
+
+    let p = format!("/api/apps/{app}/crons");
+    assert_eq!(s.call("POST", &p, json!({"schedule": "61 * * * *", "command": "x"})).await.0, 400);
+    s.ok("POST", &p, json!({"schedule": "*/5 * * * *", "command": "echo hi"})).await;
+    let id = s.ok("GET", &p, json!({})).await[0]["id"].as_str().unwrap().to_owned();
+    s.ok("POST", &format!("{p}/{id}"), json!({})).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let c = s.ok("GET", &p, json!({})).await[0].clone();
+    assert_eq!((&c["last_code"], &c["last_output"], &c["running"]), (&json!(0), &json!("ran echo hi"), &json!(false)));
+    let (other, _) = s.app(json!({})).await;
+    assert_eq!(s.call("DELETE", &format!("/api/apps/{other}/crons/{id}"), json!({})).await.0, 404);
+}
+
+#[tokio::test]
+async fn messages_arrive_and_secrets_stay_out() {
+    let s = Server::new().await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook-secret", l.local_addr().unwrap());
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    tokio::spawn(async move {
+        let app = Router::new().route("/hook-secret", post(async move |Json(v): Json<Value>| g.lock().unwrap().push(v)));
+        axum::serve(l, app).await
+    });
+    let channel = |url: &str| json!({"kind": "webhook", "name": "Mine", "events": ["deploy_failed"], "url": url});
+    let (st, e) = s.call("POST", "/api/channels", channel("http://127.0.0.1:1/hook-secret")).await;
+    assert!(st == 400 && !e.to_string().contains("hook-secret"), "{e}");
+    s.ok("POST", "/api/channels", channel(&url)).await;
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    s.docker.broken.store(true, SeqCst);
+    let v = s.ok("POST", &format!("/api/apps/{app}/actions/deploy"), json!({})).await;
+    s.wait(v["deployment"].as_str().unwrap()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let events: Vec<_> = got.lock().unwrap().iter().map(|v| v["event"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(events, ["test", "deploy_failed"]);
+    let stored: String = s.ctx.db.read(|c| Ok(c.query_row("SELECT data FROM channels", [], |r| r.get(0))?)).await.unwrap();
+    assert!(!stored.contains("hook-secret") && !s.ok("GET", "/api/channels", json!({})).await.to_string().contains("hook-secret"));
+}
+
+#[tokio::test]
+async fn an_older_database_adopts_newer_containers() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({"V": "new"})).await;
+    s.wait(&d).await;
+    let live = s.docker.list().await.unwrap()[0].id.clone();
+    let a = app.clone();
+    s.ctx.db.write(move |c| Ok(c.execute("UPDATE apps SET container_id='gone' WHERE id=?", [a])?)).await.unwrap();
+    deploy::recover(&s.ctx).await.unwrap();
+    assert!(s.docker.inspect(&live).await.unwrap().is_some() && s.visit(HOST, "/").await.1.contains("V=new"));
+    // With no container at all, the app is deployed again.
+    s.docker.remove(&live).await.unwrap();
+    deploy::recover(&s.ctx).await.unwrap();
+    for _ in 0..100 {
+        if s.visit(HOST, "/").await.0 == 200 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the app did not come back");
+}
+
+#[tokio::test]
+async fn local_details_stay_local() {
+    let s = Server::new().await;
+    // The test's visitor comes from outside.
+    assert_eq!(s.call("GET", "/api/health", json!({})).await.0, 404);
+    let mut r = axum::http::Request::get("/api/health").body(Body::empty()).unwrap();
+    r.extensions_mut().insert(Visitor { ip: "127.0.0.1".parse().unwrap(), direct: true });
+    use tower::ServiceExt;
+    assert_eq!(s.ctx.router.get().unwrap().clone().oneshot(r).await.unwrap().status(), 200);
+    // A key that does not belong to the data stops hosty instead of losing secrets.
+    crate::upgrade::check_key(&s.ctx).await.unwrap();
+    s.ctx.db.set_setting("key_check", crate::crypto::Crypto::new(&[1; 32]).encrypt("key", "hosty")).await.unwrap();
+    assert!(crate::upgrade::check_key(&s.ctx).await.is_err());
 }
 
 /// Not a test: serves the dashboard with fake containers, for trying the

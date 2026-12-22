@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Saves a working hosty (program, settings, key, services, database) and brings
+# it back. Needs nothing from hosty itself, so it works when hosty does not:
+#
+#   sudo /usr/local/lib/hosty/restore-point list
+#   sudo /usr/local/lib/hosty/restore-point restore [id]     the newest without an id
+#
+# Apps, databases and volumes run on their own in Docker and are not touched.
+set -Eeuo pipefail
+
+DATA=/var/lib/hosty
+POINTS=$DATA/restore-points
+PENDING=$DATA/upgrade-pending
+STATUS=$DATA/upgrade.json
+KEEP=3
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# Written in one step, so a reader never sees half of it.
+status() { # state, message
+  jq -n --arg state "$1" --arg message "$2" --arg from "${FROM:-}" --arg to "${TO:-}" --arg point "${POINT:-}" \
+    '{state: $state, message: $message, from: $from, to: $to, point: $point, at: (now | floor)}' >"$STATUS.new"
+  chmod 600 "$STATUS.new"
+  mv -f "$STATUS.new" "$STATUS"
+}
+
+health() { curl -ksf --max-time 4 https://127.0.0.1:8443/api/health; }
+
+# Waits until hosty answers with the wanted version ("" for any) and at least as
+# many apps as before, and still does a few seconds later.
+healthy() { # version, apps, seconds
+  local end=$((SECONDS + $3)) good=0 h
+  while ((SECONDS < end)); do
+    if h=$(health) && jq -e --arg v "$1" --argjson n "$2" '($v == "" or .version == $v) and .apps_up >= $n' <<<"$h" >/dev/null; then
+      good=$((good + 1))
+      ((good < 5)) || return 0
+    else
+      good=0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# bash ignores "set -e" inside functions whose result is tested, so the next two
+# check every step themselves.
+
+# Prints the id of the new point.
+create() { # reason, program that can copy the database
+  local id tmp f files=()
+  id=$(date -u +%Y%m%d-%H%M%S)
+  tmp=$POINTS/.new
+  umask 077
+  mkdir -p "$POINTS" && rm -rf "$tmp" && mkdir "$tmp" || return 1
+  for f in usr/local/bin/hosty usr/local/bin/railpack usr/local/lib/hosty etc/hosty \
+    etc/fail2ban/filter.d/hosty.conf etc/fail2ban/jail.d/hosty.conf; do
+    [[ ! -e /$f ]] || files+=("$f")
+  done
+  for f in /etc/systemd/system/hosty*.s*; do files+=("${f#/}"); done
+  tar -cpf "$tmp/files.tar" -C / "${files[@]}" || return 1
+  "${2:-/usr/local/bin/hosty}" snapshot "$tmp/hosty.db" || return 1
+  cp "${BASH_SOURCE[0]}" "$tmp/restore-point" || return 1
+  jq -n --arg id "$id" --arg reason "$1" --arg version "$(/usr/local/bin/hosty version 2>/dev/null || echo unknown)" \
+    '{id: $id, reason: $reason, version: $version, at: (now | floor)}' >"$tmp/info.json" || return 1
+  # On disk before anything changes, in case the power fails.
+  sync -f "$tmp"
+  mv "$tmp" "$POINTS/$id" || return 1
+  # shellcheck disable=SC2012 # the names are ours
+  ls -1 "$POINTS" | sort -r | tail -n +$((KEEP + 1)) | while read -r f; do rm -rf "${POINTS:?}/$f"; done
+  echo "$id"
+}
+
+restore() { # id
+  local id=${1:-} dir
+  # shellcheck disable=SC2012
+  [[ -n $id ]] || id=$(ls -1 "$POINTS" 2>/dev/null | sort -r | head -1)
+  [[ $id =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "there is no such restore point"
+  dir=$POINTS/$id
+  tar -tf "$dir/files.tar" >/dev/null && [[ -s $dir/hosty.db ]] || die "restore point $id is not complete, so nothing was changed"
+  systemctl stop hosty.service
+  if [[ -f $DATA/hosty.db ]]; then
+    rm -rf "$DATA/before-restore"
+    mkdir -m 700 "$DATA/before-restore" && mv "$DATA"/hosty.db* "$DATA/before-restore/" || return 1
+  fi
+  install -m 600 "$dir/hosty.db" "$DATA/hosty.db" || return 1
+  tar -xpf "$dir/files.tar" -C / || return 1
+  rm -f "$PENDING" "$PENDING.tries"
+  systemctl daemon-reload
+  systemctl reset-failed hosty.service 2>/dev/null
+  systemctl start hosty-http.socket hosty-https.socket hosty-panel.socket hosty.service || return 1
+  healthy "" 0 60
+}
+
+# Installs a downloaded release and goes back if it does not work.
+upgrade() { # folder with the release
+  local dir=$1 before
+  [[ -x $dir/hosty && -f $dir/install.sh ]] || die "$dir does not hold a hosty release"
+  FROM=$(/usr/local/bin/hosty version) TO=$("$dir/hosty" version) POINT=
+  before=$(health | jq .apps_up || echo 0)
+  status running "Saving a restore point"
+  if ! POINT=$(create "Before the upgrade from $FROM to $TO"); then
+    status failed "The restore point could not be saved, so nothing was changed."
+    return 1
+  fi
+  echo "$POINTS/$POINT" >"$PENDING"
+  rm -f "$PENDING.tries"
+  status running "Installing version $TO"
+  if HOSTY_BINARY=$dir/hosty HOSTY_RESTORE_POINT=$POINTS/$POINT timeout 900 bash "$dir/install.sh" --upgrade &&
+    status running "Checking version $TO" && healthy "$TO" "${before:-0}" 90; then
+    rm -f "$PENDING" "$PENDING.tries"
+    status "done" "Version $TO is running."
+    return 0
+  fi
+  status running "Version $TO does not work here. Going back to $FROM"
+  if restore "$POINT"; then
+    status restored "Version $TO did not work here, so hosty went back to $FROM. Your apps kept running."
+  else
+    status broken "Going back to $FROM failed too. On the server, look at: journalctl -u hosty -n 50"
+  fi
+  return 1
+}
+
+# Runs before every start of hosty. If an upgrade was cut off, for example by a
+# power failure, and the new version keeps failing, this goes back.
+guard() {
+  local tries
+  [[ -s $PENDING ]] || return 0
+  ! systemctl is-active -q hosty-upgrade.service || return 0
+  tries=$(($(cat "$PENDING.tries" 2>/dev/null || echo 0) + 1))
+  echo "$tries" >"$PENDING.tries"
+  if ((tries >= 5)); then
+    systemd-run -q --collect --unit=hosty-rescue bash "$(cat "$PENDING")/restore-point" rescue
+  fi
+}
+
+[[ $EUID -eq 0 ]] || die "run this with sudo"
+case ${1:-} in
+  create) create "${2:-Made by hand}" "${3:-}" ;;
+  restore)
+    FROM=$(/usr/local/bin/hosty version 2>/dev/null || true)
+    if restore "${2:-}"; then
+      TO=$(/usr/local/bin/hosty version)
+      status restored "hosty is back to version $TO, as it was at the restore point."
+      echo "hosty $TO is running again."
+    else
+      status broken "The restored version does not answer. On the server, look at: journalctl -u hosty -n 50"
+      die "the restored version does not answer. Look at: journalctl -u hosty -n 50"
+    fi
+    ;;
+  rescue)
+    POINT=$(basename "$(cat "$PENDING")")
+    if restore "$POINT"; then
+      status restored "An upgrade was interrupted and did not start, so hosty went back to the version before."
+    else
+      status broken "An upgrade was interrupted and going back failed. On the server, look at: journalctl -u hosty -n 50"
+    fi
+    ;;
+  upgrade) upgrade "${2:?folder}" ;;
+  guard) guard ;;
+  list)
+    for f in "$POINTS"/*/info.json; do
+      [[ ! -e $f ]] || jq -r '"\(.id)  version \(.version)  \(.reason)"' "$f"
+    done
+    ;;
+  *) sed -n '2,8p' "${BASH_SOURCE[0]}" ;;
+esac

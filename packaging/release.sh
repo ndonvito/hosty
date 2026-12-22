@@ -14,4 +14,5 @@ for arch in "$@"; do
   chmod 755 "dist/$arch/hosty" "dist/$arch/install.sh"
   tar -czf "dist/hosty-linux-$arch.tar.gz" -C "dist/$arch" hosty packaging install.sh
 done
+sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 >dist/VERSION
 (cd dist && sha256sum hosty-linux-*.tar.gz | tr -d '*' >SHA256SUMS)

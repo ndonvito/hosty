@@ -11,8 +11,11 @@ pub struct Config {
     pub panel: SocketAddr,
     pub public_ip: String,
     pub acme_directory: String,
-    pub build_memory_mb: u64,
-    pub build_cpus: f64,
+    /// Certificate of a private certificate authority, for testing or company networks.
+    pub acme_ca: Option<PathBuf>,
+    pub cloudflare_api: String,
+    /// Where new versions are published.
+    pub releases: String,
 }
 
 fn var(name: &str, default: &str) -> String {
@@ -40,8 +43,9 @@ impl Config {
                 "HOSTY_ACME_DIRECTORY",
                 "https://acme-v02.api.letsencrypt.org/directory",
             ),
-            build_memory_mb: var("HOSTY_BUILD_MEMORY_MB", "1536").parse()?,
-            build_cpus: var("HOSTY_BUILD_CPUS", "1").parse()?,
+            acme_ca: Some(PathBuf::from(var("HOSTY_ACME_CA", ""))).filter(|p| !p.as_os_str().is_empty()),
+            cloudflare_api: var("HOSTY_CLOUDFLARE_API", "https://api.cloudflare.com/client/v4"),
+            releases: var("HOSTY_RELEASES", "https://github.com/NDonvito/hosty/releases").trim_end_matches('/').into(),
         })
     }
     pub fn db_path(&self) -> PathBuf {

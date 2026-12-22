@@ -1,9 +1,10 @@
 //! Apps, deployments, variables, volumes, domains, logs and webhooks.
 use super::*;
 use crate::{
-    certs,
+    certs, cloudflare, compose,
+    databases::Database,
     deploy::{self, App},
-    git, net,
+    git, net, previews,
 };
 use axum::{
     Extension,
@@ -29,6 +30,10 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/apps/{id}/domains/{did}", get(domain_check).patch(domain_edit).delete(domain_remove))
         .route("/api/apps/{id}/logs", get(logs))
         .route("/api/apps/{id}/usage", get(usage))
+        .route("/api/apps/{id}/compose", get(compose_get))
+        .route("/api/apps/{id}/crons", get(crons).post(cron_add))
+        .route("/api/apps/{id}/crons/{cid}", axum::routing::patch(cron_edit).delete(cron_remove).post(cron_run))
+        .route("/api/apps/{id}/link", post(link))
         .route("/api/apps/{id}/webhook", get(webhook_info))
         .route("/api/deployments/{id}", get(deployment))
         .route("/api/deployments/{id}/log", get(deployment_log))
@@ -38,9 +43,24 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/hooks/app/{id}", post(hook_app))
 }
 
-async fn load(ctx: &Ctx, id: &str) -> Result<App, ApiError> {
+async fn find(ctx: &Ctx, id: &str) -> Result<App, ApiError> {
     let i = id.to_owned();
     ctx.db.read(move |c| App::get(c, &i)).await?.ok_or_else(not_found)
+}
+/// Every request about an app goes through here: people with access to some
+/// projects get "not found" for the others.
+pub async fn load(ctx: &Ctx, u: &User, id: &str) -> Result<App, ApiError> {
+    let a = find(ctx, id).await?;
+    project(u, &a.project_id)?;
+    Ok(a)
+}
+/// A Compose file can mount any folder of the server or run privileged, so
+/// everything that shapes one is for admins.
+fn compose_needs_admin(a: &App, u: &User) -> Result<(), ApiError> {
+    if compose::is(a) && u.role < Role::Admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only admins can change apps that use Compose".into()));
+    }
+    Ok(())
 }
 
 const DEPLOYMENT: &str = "json_object('id',d.id,'app_id',d.app_id,'status',d.status,'step',d.step,'reason',d.reason,
@@ -50,18 +70,18 @@ fn parsed(s: Option<String>) -> Value {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-async fn overview(State(ctx): Cx, _: Viewer) -> Out {
+async fn overview(State(ctx): Cx, Viewer(u): Viewer) -> Out {
     let apps = ctx
         .db
         .read(|c| {
             db::rows(
                 c,
                 &format!(
-                    "SELECT a.id,a.project_id,a.name,a.source_kind,a.repo_url,a.branch,a.image,a.desired,a.container_id IS NOT NULL,
+                    "SELECT a.id,a.project_id,a.name,CASE WHEN a.build_type='compose' THEN 'compose' ELSE a.source_kind END,a.repo_url,a.branch,a.image,a.desired,a.container_id IS NOT NULL,
                      (SELECT host FROM domains WHERE app_id=a.id AND redirect_to=''
                       ORDER BY host IN (SELECT host FROM certs WHERE cert_pem<>'') DESC,https,created_at LIMIT 1),
                      (SELECT {DEPLOYMENT} FROM deployments d WHERE d.app_id=a.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
-                     FROM apps a ORDER BY a.created_at"
+                     ,a.parent_id FROM apps a ORDER BY a.created_at"
                 ),
                 [],
                 |r| {
@@ -69,7 +89,7 @@ async fn overview(State(ctx): Cx, _: Viewer) -> Out {
                         "id": r.get::<_, String>(0)?, "project_id": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
                         "source_kind": r.get::<_, String>(3)?, "repo_url": r.get::<_, String>(4)?, "branch": r.get::<_, String>(5)?,
                         "image": r.get::<_, String>(6)?, "desired": r.get::<_, String>(7)?, "deployed": r.get::<_, bool>(8)?,
-                        "host": r.get::<_, Option<String>>(9)?, "latest": parsed(r.get(10)?),
+                        "host": r.get::<_, Option<String>>(9)?, "latest": parsed(r.get(10)?), "parent_id": r.get::<_, Option<String>>(11)?,
                     }))
                 },
             )
@@ -78,13 +98,16 @@ async fn overview(State(ctx): Cx, _: Viewer) -> Out {
     let up = up_apps(&ctx);
     let apps: Vec<Value> = apps
         .into_iter()
+        .filter(|a| a["project_id"].as_str().is_some_and(|p| u.may_see(p)))
         .map(|mut a| {
             a["up"] = json!(a["id"].as_str().is_some_and(|i| up.contains(i)));
             a["https"] = json!(a["host"].as_str().is_some_and(|h| ctx.certs.has(h)));
             a
         })
         .collect();
-    Ok(Json(json!({"projects": projects(&ctx).await?, "apps": apps})))
+    let databases = ctx.db.read(|c| db::rows(c, "SELECT * FROM databases ORDER BY created_at", [], Database::from_row)).await?;
+    let databases: Vec<_> = databases.into_iter().filter(|d| u.may_see(&d.project_id)).collect();
+    Ok(Json(json!({"projects": projects(&ctx, &u).await?, "apps": apps, "databases": databases})))
 }
 fn up_apps(ctx: &Ctx) -> std::collections::HashSet<String> {
     ctx.routes
@@ -97,7 +120,7 @@ fn up_apps(ctx: &Ctx) -> std::collections::HashSet<String> {
         .collect()
 }
 
-fn slugify(name: &str) -> String {
+pub fn slugify(name: &str) -> String {
     let s: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
     let s = s[..s.len().min(30)].trim_matches('-').to_owned();
@@ -119,6 +142,16 @@ struct Create {
     root_dir: String,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// A pasted Compose file.
+    #[serde(default)]
+    compose: String,
+    #[serde(default)]
+    build_type: String,
+}
+fn check_compose(text: &str) -> Result<()> {
+    ensure!(text.contains("services:"), "paste a Compose file; it contains a line \"services:\"");
+    ensure!(text.len() <= 200_000, "that Compose file is too long");
+    Ok(())
 }
 fn check_image(i: &str) -> Result<()> {
     ensure!(
@@ -137,13 +170,21 @@ fn check_env_name(k: &str) -> Result<()> {
 }
 
 async fn create(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Json(b): Json<Create>) -> Out {
+    whole(&u)?;
     let name = settings::check_name(&b.name)?;
-    let git_app = b.image.trim().is_empty();
+    let pasted = !b.compose.trim().is_empty();
+    let git_app = b.image.trim().is_empty() && !pasted;
+    let build = if git_app && b.build_type == "compose" { "compose" } else { "auto" };
+    if (pasted || build == "compose") && u.role < Role::Admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only admins can add apps that use Compose".into()));
+    }
     let (mut repo, mut branch) = (String::new(), String::new());
     if git_app {
         repo = git::check_url(&b.repo_url)?.to_string();
         branch = b.branch.trim().into();
         git::check_branch(&branch)?;
+    } else if pasted {
+        check_compose(&b.compose)?;
     } else {
         check_image(b.image.trim())?;
     }
@@ -158,13 +199,16 @@ async fn create(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
             let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)", [&b.project_id], |r| r.get(0))?;
             ensure!(exists, "that project no longer exists");
             let mut slug = base.clone();
-            while c.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE slug=?)", [&slug], |r| r.get::<_, bool>(0))? {
+            while c.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE slug=?1) OR EXISTS(SELECT 1 FROM databases WHERE slug=?1)", [&slug], |r| r.get::<_, bool>(0))? {
                 slug = format!("{base}-{}", &crypto::id()[..4]);
             }
             c.execute(
-                "INSERT INTO apps(id,project_id,name,slug,source_kind,repo_url,source_id,branch,image,root_dir,webhook_secret,created_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                params![i, b.project_id, n, slug, if git_app { "git" } else { "image" }, repo, b.source_id, branch, b.image.trim(), b.root_dir.trim(), crypto::token(), now()],
+                "INSERT INTO apps(id,project_id,name,slug,source_kind,repo_url,source_id,branch,image,root_dir,build_type,compose,webhook_secret,created_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    i, b.project_id, n, slug, if git_app { "git" } else if pasted { "compose" } else { "image" }, repo, b.source_id, branch, b.image.trim(),
+                    b.root_dir.trim(), build, b.compose, crypto::token(), now()
+                ],
             )?;
             for (k, v) in env {
                 c.execute("INSERT INTO env_vars VALUES (?,?,?)", params![i, k, v])?;
@@ -182,9 +226,9 @@ async fn create(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     Ok(Json(json!({"id": id, "deployment": d})))
 }
 
-async fn detail(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
-    let app_id = load(&ctx, &id).await?.id;
-    let (volumes, mut domains, deployments, project, created) = ctx
+async fn detail(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Out {
+    let app_id = load(&ctx, &u, &id).await?.id;
+    let (volumes, mut domains, deployments, project, created, previews) = ctx
         .db
         .read(move |c| {
             let v = db::rows(c, "SELECT id,docker_name,mount_path FROM volumes WHERE app_id=? ORDER BY created_at", [&id], |r| {
@@ -192,12 +236,12 @@ async fn detail(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
             })?;
             let d = db::rows(
                 c,
-                "SELECT d.id,d.host,d.https,d.redirect_to,coalesce(c.error,''),coalesce(c.not_after,0) FROM domains d
+                "SELECT d.id,d.host,d.https,d.redirect_to,coalesce(c.error,''),coalesce(c.not_after,0),d.cf_record<>'' FROM domains d
                  LEFT JOIN certs c ON c.host=d.host WHERE d.app_id=? ORDER BY d.https DESC,d.created_at",
                 [&id],
                 |r| {
                     Ok(json!({"id": r.get::<_, String>(0)?, "host": r.get::<_, String>(1)?, "https": r.get::<_, bool>(2)?,
-                        "redirect_to": r.get::<_, String>(3)?, "cert_error": r.get::<_, String>(4)?, "cert_until": r.get::<_, i64>(5)?}))
+                        "redirect_to": r.get::<_, String>(3)?, "cert_error": r.get::<_, String>(4)?, "cert_until": r.get::<_, i64>(5)?, "dns_by_hosty": r.get::<_, bool>(6)?}))
                 },
             )?;
             let p = db::rows(c, &format!("SELECT {DEPLOYMENT} FROM deployments d WHERE app_id=? ORDER BY created_at DESC,rowid DESC LIMIT 30"), [&id], |r| {
@@ -205,26 +249,32 @@ async fn detail(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
             })?;
             let (project, created): (String, i64) =
                 c.query_row("SELECT p.name,a.created_at FROM apps a JOIN projects p ON p.id=a.project_id WHERE a.id=?", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            Ok((v, d, p, project, created))
+            let previews = db::rows(c, "SELECT id,name,pr FROM apps WHERE parent_id=? ORDER BY pr DESC", [&id], |r| {
+                Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "pr": r.get::<_, i64>(2)?}))
+            })?;
+            Ok((v, d, p, project, created, previews))
         })
         .await?;
     for d in &mut domains {
         d["cert"] = json!(d["host"].as_str().is_some_and(|h| ctx.certs.has(h)));
     }
     // Read last, so a deployment that just finished never shows next to the app's old state.
-    let app = load(&ctx, &app_id).await?;
+    let app = load(&ctx, &u, &app_id).await?;
     let up = up_apps(&ctx).contains(&app.id);
-    Ok(Json(json!({"app": app, "up": up, "volumes": volumes, "domains": domains, "deployments": deployments, "project": project, "created_at": created})))
+    Ok(Json(json!({"app": app, "up": up, "volumes": volumes, "domains": domains, "deployments": deployments, "project": project, "created_at": created, "previews": previews})))
 }
 
 fn check_app(a: &App) -> Result<()> {
     if a.source_kind == "git" {
         git::check_url(&a.repo_url)?;
         git::check_branch(&a.branch)?;
+    } else if a.source_kind == "compose" {
+        check_compose(&a.compose)?;
     } else {
         check_image(&a.image)?;
     }
-    ensure!(["auto", "dockerfile", "railpack", "static"].contains(&a.build_type.as_str()), "unknown build type");
+    ensure!(a.service.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !a.service.starts_with('-'), "that is not a service name");
+    ensure!(["auto", "dockerfile", "railpack", "static", "compose"].contains(&a.build_type.as_str()), "unknown build type");
     ensure!(["auto", "rolling", "recreate"].contains(&a.strategy.as_str()), "unknown deploy strategy");
     ensure!(["off", "standard", "strict"].contains(&a.shield.as_str()), "unknown protection level");
     ensure!(a.health_path.is_empty() || (a.health_path.starts_with('/') && !a.health_path.contains(char::is_whitespace)), "the health check path must start with /");
@@ -239,7 +289,8 @@ fn check_app(a: &App) -> Result<()> {
 }
 
 async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<Value>) -> Out {
-    let mut a = load(&ctx, &id).await?;
+    let mut a = load(&ctx, &u, &id).await?;
+    let before = a.clone();
     let text = |k: &str, f: &mut String| {
         if let Some(s) = b[k].as_str() {
             *f = s.trim().into();
@@ -259,6 +310,13 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     text("watch_paths", &mut a.watch_paths);
     text("shield", &mut a.shield);
     text("strategy", &mut a.strategy);
+    text("service", &mut a.service);
+    if let Some(s) = b["compose"].as_str() {
+        a.compose = s.into();
+    }
+    if let Some(x) = b["previews"].as_bool() {
+        a.previews = x;
+    }
     if let Some(x) = b.get("source_id") {
         a.source_id = x.as_str().filter(|s| !s.is_empty()).map(Into::into);
     }
@@ -282,20 +340,34 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     }
     a.name = settings::check_name(&a.name)?;
     check_app(&a)?;
-    let name = a.name.clone();
+    compose_needs_admin(&before, &u)?;
+    compose_needs_admin(&a, &u)?;
+    if a.previews && (a.source_kind != "git" || a.parent_id.is_some() || compose::is(&a)) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "previews need an app from a Git repository that does not use Compose".into()));
+    }
+    // Somebody limited to a few projects must not reach other repositories
+    // through this server's Git connections.
+    if u.projects.is_some() && (a.repo_url != before.repo_url || a.source_id != before.source_id) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only people with access to the whole server can change the repository".into()));
+    }
+    let (name, previews_on) = (a.name.clone(), a.previews);
     ctx.db
         .write(move |c| {
             c.execute(
                 "UPDATE apps SET name=?,repo_url=?,source_id=?,branch=?,image=?,build_type=?,root_dir=?,dockerfile=?,static_dir=?,build_cmd=?,
-                 start_cmd=?,port=?,health_path=?,health_timeout=?,auto_deploy=?,watch_paths=?,cpu_limit=?,mem_limit_mb=?,shield=?,strategy=? WHERE id=?",
+                 start_cmd=?,port=?,health_path=?,health_timeout=?,auto_deploy=?,watch_paths=?,cpu_limit=?,mem_limit_mb=?,shield=?,strategy=?,compose=?,service=?,previews=? WHERE id=?",
                 params![
                     a.name, a.repo_url, a.source_id, a.branch, a.image, a.build_type, a.root_dir, a.dockerfile, a.static_dir, a.build_cmd,
-                    a.start_cmd, a.port, a.health_path, a.health_timeout, a.auto_deploy, a.watch_paths, a.cpu_limit, a.mem_limit_mb, a.shield, a.strategy, a.id
+                    a.start_cmd, a.port, a.health_path, a.health_timeout, a.auto_deploy, a.watch_paths, a.cpu_limit, a.mem_limit_mb, a.shield, a.strategy,
+                    a.compose, a.service, a.previews, a.id
                 ],
             )?;
             Ok(())
         })
         .await?;
+    if before.previews && !previews_on {
+        previews::remove_all(&ctx, &before.id).await?;
+    }
     // Protection takes effect at once; the rest with the next deployment.
     deploy::refresh_routes(&ctx).await?;
     audit(&ctx, &u, &v, "changed app", &name).await?;
@@ -308,19 +380,23 @@ struct Remove {
     delete_data: bool,
 }
 async fn remove(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(id): Path<String>, Query(q): Query<Remove>) -> Out {
-    let app = load(&ctx, &id).await?;
+    let app = load(&ctx, &u, &id).await?;
     deploy::delete(&ctx, &app, q.delete_data).await?;
     audit(&ctx, &u, &v, if q.delete_data { "deleted app and its data" } else { "deleted app" }, &app.name).await?;
     ok()
 }
 
 async fn action(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path((id, action)): Path<(String, String)>) -> Out {
-    let app = load(&ctx, &id).await?;
+    let app = load(&ctx, &u, &id).await?;
     let mut out = json!({"ok": true});
     let done = match action.as_str() {
         "deploy" => {
             out["deployment"] = json!(deploy::enqueue(&ctx, &id, "manual", None).await?);
             "deployed app"
+        }
+        "apply" if compose::is(&app) => {
+            out["deployment"] = json!(deploy::enqueue(&ctx, &id, "manual", None).await?);
+            "restarted app"
         }
         "apply" => {
             let live = app.live_deployment.clone().context("deploy the app first")?;
@@ -343,12 +419,13 @@ async fn action(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
 
 // --- Variables ---
 
-async fn env_get(State(ctx): Cx, _: Deployer, Path(id): Path<String>) -> Out {
-    load(&ctx, &id).await?;
+async fn env_get(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
+    load(&ctx, &u, &id).await?;
     Ok(Json(json!(deploy::env(&ctx, &id).await?)))
 }
 async fn env_put(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<BTreeMap<String, String>>) -> Out {
-    let app = load(&ctx, &id).await?;
+    let app = load(&ctx, &u, &id).await?;
+    compose_needs_admin(&app, &u)?;
     for (k, v) in &b {
         check_env_name(k)?;
         if v.contains('\0') {
@@ -386,7 +463,10 @@ fn check_mount(p: &str) -> Result<String> {
     Ok(p.into())
 }
 async fn volume_add(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<NewVolume>) -> Out {
-    let app = load(&ctx, &id).await?;
+    let app = load(&ctx, &u, &id).await?;
+    if compose::is(&app) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "add volumes in the Compose file".into()));
+    }
     let path = check_mount(&b.mount_path)?;
     let (p, vid) = (path.clone(), crypto::id());
     let docker = format!("hosty-{}-{vid}", app.slug);
@@ -404,7 +484,7 @@ async fn volume_add(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extensi
 /// Detaches a volume. The data goes only when asked, and only once no
 /// container uses it, which Docker enforces.
 async fn volume_remove(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path((id, vid)): Path<(String, String)>, Query(q): Query<Remove>) -> Out {
-    let app = load(&ctx, &id).await?;
+    let app = load(&ctx, &u, &id).await?;
     let (i, x) = (id.clone(), vid.clone());
     let name: Option<String> = ctx
         .db
@@ -435,10 +515,24 @@ struct NewDomain {
     /// Send visitors to the app's other domain instead of serving the app.
     #[serde(default)]
     redirect_to: String,
+    /// Create the DNS record at Cloudflare.
+    #[serde(default)]
+    create_dns: bool,
+    #[serde(default)]
+    proxied: bool,
 }
 async fn domain_add(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<NewDomain>) -> Out {
-    load(&ctx, &id).await?;
-    let host = net::clean_host(b.host.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/')).context("enter a domain such as example.com")?;
+    load(&ctx, &u, &id).await?;
+    let given = b.host.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
+    let host = match given.strip_prefix("*.") {
+        Some(rest) => format!("*.{}", net::clean_host(rest).context("enter a domain such as *.example.com")?),
+        None => net::clean_host(given).context("enter a domain such as example.com")?,
+    };
+    if let Some(below) = host.strip_prefix("*.") {
+        // Everything below a domain, also what other projects may want to use.
+        whole(&u)?;
+        cloudflare::zone_of(&ctx, below).await?.context("wildcard domains need the domain's Cloudflare account. Connect it in the settings first.")?;
+    }
     let to = if b.redirect_to.is_empty() { String::new() } else { format!("https://{}", net::clean_host(&b.redirect_to).context("choose a valid domain to redirect to")?) };
     let did = crypto::id();
     let (d, h) = (did.clone(), host.clone());
@@ -450,35 +544,64 @@ async fn domain_add(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extensi
                 |r| r.get(0),
             )?;
             ensure!(!taken, "{h} is already in use on this server");
-            c.execute("INSERT INTO domains VALUES (?,?,?,1,?,?)", params![d, id, h, to, now()])?;
+            c.execute("INSERT INTO domains(id,app_id,host,https,redirect_to,created_at) VALUES (?,?,?,1,?,?)", params![d, id, h, to, now()])?;
             c.execute("UPDATE certs SET retry_at=0,failures=0 WHERE host=?", [h])?;
             Ok(())
         })
         .await?;
+    if b.create_dns {
+        whole(&u)?;
+        let d = did.clone();
+        let saved = match cloudflare::create_record(&ctx, &host, b.proxied).await {
+            Ok(r) => ctx.db.write(move |c| Ok(c.execute("UPDATE domains SET cf_record=? WHERE id=?", params![r, d])?)).await,
+            Err(e) => {
+                ctx.db.write(move |c| Ok(c.execute("DELETE FROM domains WHERE id=?", [d])?)).await?;
+                Err(e)
+            }
+        };
+        saved?;
+    }
     deploy::refresh_routes(&ctx).await?;
     ctx.cert_wake.notify_one();
     audit(&ctx, &u, &v, "added domain", &host).await?;
     Ok(Json(json!({"id": did})))
 }
-async fn domain_host(ctx: &Ctx, app: &str, id: &str) -> Result<String, ApiError> {
+/// (host, Cloudflare record)
+async fn domain_host(ctx: &Ctx, u: &User, app: &str, id: &str) -> Result<(String, String), ApiError> {
+    load(ctx, u, app).await?;
     let (a, i) = (app.to_owned(), id.to_owned());
-    let h: Option<String> = ctx
+    let h: Option<(String, String)> = ctx
         .db
-        .read(move |c| Ok(c.query_row("SELECT host FROM domains WHERE app_id=? AND id=?", [a, i], |r| r.get(0)).optional()?))
+        .read(move |c| Ok(c.query_row("SELECT host,cf_record FROM domains WHERE app_id=? AND id=?", [a, i], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))
         .await?;
     h.ok_or_else(not_found)
 }
-async fn domain_check(State(ctx): Cx, _: Viewer, Path((id, did)): Path<(String, String)>) -> Out {
-    let host = domain_host(&ctx, &id, &did).await?;
-    Ok(Json(json!(certs::dns_state(&ctx, &host).await)))
+async fn domain_check(State(ctx): Cx, Viewer(u): Viewer, Path((id, did)): Path<(String, String)>) -> Out {
+    let (host, record) = domain_host(&ctx, &u, &id, &did).await?;
+    // A wildcard has no address of its own; any name below it shows where it points.
+    let probe = host.replace("*.", "hosty-check.");
+    let mut out = json!(certs::dns_state(&ctx, &probe).await);
+    if out["cloudflare"] == true || !record.is_empty() {
+        out["ssl_mode"] = json!(cloudflare::ssl_mode(&ctx, host.trim_start_matches("*.")).await);
+    }
+    if !record.is_empty() {
+        out["proxied"] = json!(cloudflare::record(&ctx, &record).await.ok().and_then(|r| r["proxied"].as_bool()));
+    }
+    Ok(Json(out))
 }
 #[derive(Deserialize)]
 struct EditDomain {
     https: Option<bool>,
+    proxied: Option<bool>,
 }
-/// Turns HTTPS on or off, and asks for a certificate again right away.
-async fn domain_edit(State(ctx): Cx, _: Deployer, Path((id, did)): Path<(String, String)>, Json(b): Json<EditDomain>) -> Out {
-    let host = domain_host(&ctx, &id, &did).await?;
+/// Turns HTTPS or Cloudflare's proxy on or off, and asks for a certificate again right away.
+async fn domain_edit(State(ctx): Cx, Deployer(u): Deployer, Path((id, did)): Path<(String, String)>, Json(b): Json<EditDomain>) -> Out {
+    let (host, record) = domain_host(&ctx, &u, &id, &did).await?;
+    if let Some(on) = b.proxied {
+        whole(&u)?;
+        ensure_record(&record)?;
+        cloudflare::set_proxied(&ctx, &record, on).await?;
+    }
     ctx.db
         .write(move |c| {
             if let Some(h) = b.https {
@@ -492,8 +615,17 @@ async fn domain_edit(State(ctx): Cx, _: Deployer, Path((id, did)): Path<(String,
     ctx.cert_wake.notify_one();
     ok()
 }
+fn ensure_record(r: &str) -> Result<()> {
+    ensure!(!r.is_empty(), "hosty did not create this DNS record, so change it at Cloudflare");
+    Ok(())
+}
 async fn domain_remove(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path((id, did)): Path<(String, String)>) -> Out {
-    let host = domain_host(&ctx, &id, &did).await?;
+    let (host, record) = domain_host(&ctx, &u, &id, &did).await?;
+    if !record.is_empty()
+        && let Err(e) = cloudflare::delete_record(&ctx, &record).await
+    {
+        tracing::warn!("cannot remove the DNS record of {host}: {e:#}");
+    }
     let h = host.clone();
     ctx.db
         .write(move |c| {
@@ -512,23 +644,24 @@ async fn domain_remove(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Exte
 
 type Events = Sse<KeepAliveStream>;
 type KeepAliveStream = std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
-fn sse(s: impl Stream<Item = Event> + Send + 'static) -> impl IntoResponse {
-    let s: KeepAliveStream = Box::pin(s.map(Ok));
+/// Ends when hosty stops, so an open page does not hold up a restart.
+pub fn sse<S: Stream<Item = Event> + Send + 'static>(ctx: &Arc<Ctx>, s: S) -> impl IntoResponse + use<S> {
+    let s: KeepAliveStream = Box::pin(s.take_until(ctx.stopping.clone().cancelled_owned()).map(Ok));
     let e: Events = Sse::new(s);
     e.keep_alive(KeepAlive::default())
 }
 
-async fn logs(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
-    let app = load(&ctx, &id).await?;
+async fn logs(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    let app = load(&ctx, &u, &id).await?;
     let c = app.container_id.context("the app has not been deployed yet")?;
     let lines = ctx.docker.logs(&c, 300, true).map(|l| Event::default().data(l));
     // Tell the page that the container ended, so it can reconnect to the next.
     let end = futures_util::stream::once(async { Event::default().event("end").data("") });
-    Ok(sse(lines.chain(end)))
+    Ok(sse(&ctx, lines.chain(end)))
 }
 
-async fn usage(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
-    let app = load(&ctx, &id).await?;
+async fn usage(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Out {
+    let app = load(&ctx, &u, &id).await?;
     let status = match &app.container_id {
         Some(c) => ctx.docker.inspect(c).await?,
         None => None,
@@ -537,8 +670,124 @@ async fn usage(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
     Ok(Json(json!(pid.map(crate::monitor::container))))
 }
 
-async fn deployment(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
-    Ok(Json(one_deployment(&ctx, &id).await?))
+/// The Compose file and the state of its services.
+async fn compose_get(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
+    let app = load(&ctx, &u, &id).await?;
+    let services = if compose::is(&app) && app.container_id.is_some() { compose::services(&app).await? } else { vec![] };
+    Ok(Json(json!({"compose": app.compose, "services": services})))
+}
+
+// --- Cron jobs ---
+
+async fn crons(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Out {
+    load(&ctx, &u, &id).await?;
+    let v = ctx
+        .db
+        .read(move |c| {
+            db::rows(c, "SELECT id,schedule,command,enabled,running,last_run,last_code,last_output FROM crons WHERE app_id=? ORDER BY created_at", [id], |r| {
+                let schedule: String = r.get(1)?;
+                let next = crate::cron::Schedule::parse(&schedule).ok().and_then(|s| s.next(now()));
+                Ok(json!({"id": r.get::<_, String>(0)?, "schedule": schedule, "command": r.get::<_, String>(2)?, "enabled": r.get::<_, bool>(3)?,
+                    "running": r.get::<_, bool>(4)?, "last_run": r.get::<_, i64>(5)?, "last_code": r.get::<_, Option<i64>>(6)?,
+                    "last_output": r.get::<_, String>(7)?, "next": next}))
+            })
+        })
+        .await?;
+    Ok(Json(json!(v)))
+}
+#[derive(Deserialize)]
+struct Cron {
+    schedule: String,
+    command: String,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+fn yes() -> bool {
+    true
+}
+impl Cron {
+    fn check(&self) -> Result<()> {
+        crate::cron::Schedule::parse(&self.schedule)?;
+        ensure!(!self.command.trim().is_empty() && self.command.len() <= 4000, "enter a command");
+        Ok(())
+    }
+}
+async fn cron_add(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<Cron>) -> Out {
+    let app = load(&ctx, &u, &id).await?;
+    b.check()?;
+    ctx.db
+        .write(move |c| {
+            let n: i64 = c.query_row("SELECT count(*) FROM crons WHERE app_id=?", [&id], |r| r.get(0))?;
+            ensure!(n < 50, "an app can have at most 50 cron jobs");
+            c.execute(
+                "INSERT INTO crons(id,app_id,schedule,command,enabled,created_at) VALUES (?,?,?,?,?,?)",
+                params![crypto::id(), id, b.schedule.trim(), b.command.trim(), b.enabled, now()],
+            )?;
+            Ok(())
+        })
+        .await?;
+    audit(&ctx, &u, &v, "added cron job", &app.name).await?;
+    ok()
+}
+async fn my_cron(ctx: &Ctx, u: &User, app: &str, id: &str) -> Result<App, ApiError> {
+    let a = load(ctx, u, app).await?;
+    if crate::scheduler::cron_app(ctx, id).await? != a.id {
+        return Err(not_found());
+    }
+    Ok(a)
+}
+async fn cron_edit(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path((id, cid)): Path<(String, String)>, Json(b): Json<Cron>) -> Out {
+    let app = my_cron(&ctx, &u, &id, &cid).await?;
+    b.check()?;
+    ctx.db.write(move |c| Ok(c.execute("UPDATE crons SET schedule=?,command=?,enabled=? WHERE id=?", params![b.schedule.trim(), b.command.trim(), b.enabled, cid])?)).await?;
+    audit(&ctx, &u, &v, "changed cron job", &app.name).await?;
+    ok()
+}
+async fn cron_remove(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path((id, cid)): Path<(String, String)>) -> Out {
+    let app = my_cron(&ctx, &u, &id, &cid).await?;
+    ctx.db.write(move |c| Ok(c.execute("DELETE FROM crons WHERE id=?", [cid])?)).await?;
+    audit(&ctx, &u, &v, "removed cron job", &app.name).await?;
+    ok()
+}
+async fn cron_run(State(ctx): Cx, Deployer(u): Deployer, Path((id, cid)): Path<(String, String)>) -> Out {
+    my_cron(&ctx, &u, &id, &cid).await?;
+    tokio::spawn(async move {
+        if let Err(e) = crate::scheduler::run_cron(&ctx, &cid).await {
+            tracing::warn!("cron job failed: {e:#}");
+        }
+    });
+    ok()
+}
+
+/// Gives an app the address of a database in the same project.
+#[derive(Deserialize)]
+struct Link {
+    database: String,
+    name: String,
+}
+async fn link(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<Link>) -> Out {
+    let app = load(&ctx, &u, &id).await?;
+    compose_needs_admin(&app, &u)?;
+    check_env_name(&b.name)?;
+    let d = crate::databases::load(&ctx, &b.database).await.map_err(|_| not_found())?;
+    if d.project_id != app.project_id {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "the app and the database must be in the same project".into()));
+    }
+    let value = ctx.crypto.encrypt(&format!("env:{id}:{}", b.name), &d.url(&ctx, false)?);
+    ctx.db
+        .write(move |c| Ok(c.execute("INSERT INTO env_vars VALUES (?,?,?) ON CONFLICT DO UPDATE SET value=excluded.value", params![id, b.name, value])?))
+        .await?;
+    audit(&ctx, &u, &v, "connected database", &format!("{} to {}", d.name, app.name)).await?;
+    ok()
+}
+
+async fn deployment(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Out {
+    Ok(Json(my_deployment(&ctx, &u, &id).await?))
+}
+async fn my_deployment(ctx: &Ctx, u: &User, id: &str) -> Result<Value, ApiError> {
+    let d = one_deployment(ctx, id).await?;
+    load(ctx, u, d["app_id"].as_str().unwrap_or_default()).await?;
+    Ok(d)
 }
 async fn one_deployment(ctx: &Ctx, id: &str) -> Result<Value, ApiError> {
     let id = id.to_owned();
@@ -550,8 +799,9 @@ async fn one_deployment(ctx: &Ctx, id: &str) -> Result<Value, ApiError> {
 }
 
 /// Follows a deployment's log file until the deployment ends.
-async fn deployment_log(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
-    one_deployment(&ctx, &id).await?;
+async fn deployment_log(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    my_deployment(&ctx, &u, &id).await?;
+    let ctx2 = ctx.clone();
     let path = ctx.cfg.log_path(&id);
     struct Tail {
         file: Option<tokio::fs::File>,
@@ -594,16 +844,16 @@ async fn deployment_log(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Re
             }
         }
     });
-    Ok(sse(s))
+    Ok(sse(&ctx2, s))
 }
 
-async fn cancel(State(ctx): Cx, _: Deployer, Path(id): Path<String>) -> Out {
-    one_deployment(&ctx, &id).await?;
+async fn cancel(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
+    my_deployment(&ctx, &u, &id).await?;
     deploy::cancel(&ctx, &id).await?;
     ok()
 }
 async fn rollback(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>) -> Out {
-    let d = one_deployment(&ctx, &id).await?;
+    let d = my_deployment(&ctx, &u, &id).await?;
     if d["can_rollback"].as_i64() != Some(1) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "that version is no longer stored on the server".into()));
     }
@@ -615,8 +865,8 @@ async fn rollback(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension
 
 // --- Webhooks ---
 
-async fn webhook_info(State(ctx): Cx, _: Deployer, Path(id): Path<String>) -> Out {
-    let app = load(&ctx, &id).await?;
+async fn webhook_info(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
+    let app = load(&ctx, &u, &id).await?;
     let panel = ctx.db.setting("panel_domain").await?.filter(|p| ctx.certs.has(p));
     let base = panel.map_or_else(|| format!("http://{}", ctx.cfg.public_ip), |p| format!("https://{p}"));
     Ok(Json(json!({"url": format!("{base}/api/hooks/app/{id}"), "secret": app.webhook_secret})))
@@ -638,10 +888,19 @@ async fn hook_github(State(ctx): Cx, h: HeaderMap, body: Bytes) -> Out {
         .find(|(_, a)| git::signature_ok(&a.webhook_secret, &body, sig))
         .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, "wrong signature".into()))?
         .0;
+    let v: Value = serde_json::from_slice(&body).context("invalid JSON")?;
+    if header(&h, "x-github-event") == "pull_request" {
+        let Some(pr) = git::parse_pull(&v) else { return ok() };
+        let repo = pr.repo.to_lowercase();
+        let apps = ctx.db.read(move |c| db::rows(c, "SELECT * FROM apps WHERE source_kind='git' AND previews=1 AND source_id=?", [source], App::from_row)).await?;
+        for a in apps.iter().filter(|a| repo_path(&a.repo_url) == repo) {
+            previews::handle(&ctx, a, &pr).await?;
+        }
+        return ok();
+    }
     if header(&h, "x-github-event") != "push" {
         return ok();
     }
-    let v: Value = serde_json::from_slice(&body).context("invalid JSON")?;
     let Some(push) = git::parse_push(&v) else { return ok() };
     let apps = ctx
         .db
@@ -665,7 +924,7 @@ async fn hook_github(State(ctx): Cx, h: HeaderMap, body: Bytes) -> Out {
 async fn hook_app(State(ctx): Cx, Path(id): Path<String>, h: HeaderMap, body: Bytes) -> Out {
     use subtle::ConstantTimeEq;
     let denied = || ApiError(StatusCode::FORBIDDEN, "wrong signature".into());
-    let app = load(&ctx, &id).await.map_err(|_| denied())?;
+    let app = find(&ctx, &id).await.map_err(|_| denied())?;
     let gitlab = header(&h, "x-gitlab-token");
     let good = bool::from(gitlab.as_bytes().ct_eq(app.webhook_secret.as_bytes()))
         || ["x-hub-signature-256", "x-hub-signature", "x-gitea-signature"]
@@ -675,6 +934,12 @@ async fn hook_app(State(ctx): Cx, Path(id): Path<String>, h: HeaderMap, body: By
         return Err(denied());
     }
     let v: Value = serde_json::from_slice(&body).context("the webhook must send JSON")?;
+    if let Some(pr) = git::parse_pull(&v) {
+        if app.previews && repo_path(&app.repo_url) == pr.repo.to_lowercase() {
+            previews::handle(&ctx, &app, &pr).await?;
+        }
+        return ok();
+    }
     let Some(push) = git::parse_push(&v) else { return ok() };
     let wanted = app.source_kind == "git" && app.auto_deploy && push.branch == app.branch && git::touches(&app.watch_paths, push.files.as_deref());
     if wanted {

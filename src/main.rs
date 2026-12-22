@@ -1,22 +1,35 @@
 mod api;
 mod auth;
+mod backups;
 mod build;
 mod certs;
+mod cloudflare;
+mod compose;
 mod config;
+mod cron;
 mod crypto;
+mod databases;
 mod db;
 mod deploy;
 mod docker;
 mod git;
 mod monitor;
 mod net;
+mod notify;
+mod previews;
 mod proxy;
+mod s3;
+mod scheduler;
 mod shield;
+mod stats;
+mod upgrade;
 
 use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::AtomicUsize},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, atomic::AtomicUsize},
+    time::Duration,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -25,9 +38,12 @@ use tokio_util::sync::CancellationToken;
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 type Live = HashMap<String, (String, Arc<AtomicUsize>)>;
+/// (state, error, time) of the last restore of a database or volume.
+type Restores = HashMap<String, (&'static str, String, i64)>;
 
 /// Everything the parts of hosty share.
 pub struct Ctx {
+    pub me: Weak<Ctx>,
     pub cfg: config::Config,
     pub db: db::Db,
     pub crypto: crypto::Crypto,
@@ -37,10 +53,15 @@ pub struct Ctx {
     pub web: reqwest::Client,
     pub certs: Arc<certs::CertStore>,
     pub shield: Arc<shield::Shield>,
+    pub stats: stats::Stats,
     pub logins: auth::LoginGuard,
     /// Password hashing needs 19 MB each time, so only a few run at once.
     pub hashing: tokio::sync::Semaphore,
     pub build_slot: tokio::sync::Semaphore,
+    pub backup_slot: tokio::sync::Semaphore,
+    /// One permit for each open connection.
+    pub connections: Arc<tokio::sync::Semaphore>,
+    pub stopping: CancellationToken,
     pub route_turn: tokio::sync::Mutex<()>,
     pub deploy_wake: Notify,
     pub cert_wake: Notify,
@@ -48,28 +69,42 @@ pub struct Ctx {
     running: Mutex<HashMap<String, CancellationToken>>,
     live: Mutex<Live>,
     acme_tokens: Mutex<HashMap<String, String>>,
+    /// Main process of every running app.
+    pids: Mutex<HashMap<String, i64>>,
+    restores: Mutex<Restores>,
+    database_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
+const MAX_CONNECTIONS: usize = 10_000;
 
 impl Ctx {
-    pub fn new(cfg: config::Config, docker: Arc<dyn docker::Engine>) -> Result<Self> {
+    pub fn new(cfg: config::Config, docker: Arc<dyn docker::Engine>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(cfg.data_dir.join("logs"))
             .with_context(|| format!("cannot create {}", cfg.data_dir.display()))?;
-        Ok(Self {
-            db: db::Db::open(&cfg.db_path())?,
-            crypto: crypto::Crypto::load_or_create(&cfg.key_file)?,
+        let db = db::Db::open(&cfg.db_path())?;
+        let crypto = crypto::Crypto::load_or_create(&cfg.key_file)?;
+        let web = reqwest::Client::builder()
+            .user_agent(concat!("hosty/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let certs = Arc::new(certs::CertStore::new(&cfg.public_ip)?);
+        Ok(Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            db,
+            crypto,
             docker,
             routes: Default::default(),
             http: proxy::client(),
-            web: reqwest::Client::builder()
-                .user_agent(concat!("hosty/", env!("CARGO_PKG_VERSION")))
-                .timeout(std::time::Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-            certs: Arc::new(certs::CertStore::new(&cfg.public_ip)?),
+            web,
+            certs,
+            stats: Default::default(),
             shield: Arc::new(shield::Shield::new()),
             logins: Default::default(),
             hashing: tokio::sync::Semaphore::new(2),
             build_slot: tokio::sync::Semaphore::new(1),
+            backup_slot: tokio::sync::Semaphore::new(1),
+            connections: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            stopping: CancellationToken::new(),
             route_turn: Default::default(),
             deploy_wake: Notify::new(),
             cert_wake: Notify::new(),
@@ -77,8 +112,22 @@ impl Ctx {
             running: Default::default(),
             live: Default::default(),
             acme_tokens: Default::default(),
+            pids: Default::default(),
+            restores: Default::default(),
+            database_turns: Default::default(),
             cfg,
-        })
+        }))
+    }
+    pub fn pids(&self) -> MutexGuard<'_, HashMap<String, i64>> {
+        self.pids.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn restores(&self) -> MutexGuard<'_, Restores> {
+        self.restores.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Held while a database's container is created or deleted.
+    pub fn database_turn(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut all = self.database_turns.lock().unwrap_or_else(|e| e.into_inner());
+        all.entry(id.to_owned()).or_default().clone()
     }
     pub fn running(&self) -> MutexGuard<'_, HashMap<String, CancellationToken>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
@@ -102,6 +151,13 @@ const HELP: &str = "hosty: a small PaaS for one server
   hosty serve                     run the server (systemd does this)
   hosty reset-password <email>    set a new random password and turn off 2FA
   hosty doctor                    check the installation
+
+  hosty upgrade [file]            install the newest version, or a downloaded one;
+                                  saves a restore point first
+  hosty restore-points            list the restore points
+  hosty restore [id]              go back to a restore point, or to the newest
+  hosty restore-backup <file>     put a backup of hosty itself on this server
+
   hosty version";
 
 fn main() -> Result<()> {
@@ -118,6 +174,13 @@ fn main() -> Result<()> {
         ["serve"] => rt.block_on(serve()),
         ["reset-password", email] => rt.block_on(reset_password(email.to_owned())),
         ["doctor"] => rt.block_on(doctor()),
+        ["snapshot", to] => upgrade::snapshot(&config::Config::load()?, Path::new(to)),
+        ["upgrade"] => rt.block_on(upgrade::from_terminal(None)),
+        ["upgrade", file] => rt.block_on(upgrade::from_terminal(Some(PathBuf::from(file)))),
+        ["restore-points"] => upgrade::script(&["list"]),
+        ["restore"] => upgrade::script(&["restore"]),
+        ["restore", id] => upgrade::script(&["restore", id]),
+        ["restore-backup", file] => upgrade::restore_backup(Path::new(file)),
         ["version" | "--version"] => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -130,17 +193,25 @@ fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    let ctx = Arc::new(Ctx::new(config::Config::load()?, Arc::new(docker::RealDocker::connect()?))?);
+    let ctx = Ctx::new(config::Config::load()?, Arc::new(docker::RealDocker::connect()?))?;
     _ = ctx.router.set(api::router(ctx.clone()));
     api::ensure_setup_token(&ctx).await?;
     if let Some(l) = ctx.db.setting("shield_lists").await? {
         ctx.shield.set_lists(&serde_json::from_str(&l)?);
     }
+    upgrade::check_key(&ctx).await?;
     ctx.certs.reload(&ctx).await?;
+    scheduler::recover(&ctx).await?;
+    if let Err(e) = backups::recover(&ctx).await {
+        tracing::error!("cannot clean up after interrupted backups: {e:#}");
+    }
     // Know the routes before accepting visitors.
     if let Err(e) = deploy::recover(&ctx).await {
         tracing::error!("cannot check running apps: {e:#}");
         deploy::refresh_routes(&ctx).await?;
+    }
+    if let Err(e) = databases::recover(&ctx).await {
+        tracing::error!("cannot check the databases: {e:#}");
     }
     for (entry, l) in proxy::listeners(&ctx)? {
         tracing::info!("listening on {}", l.local_addr()?);
@@ -149,6 +220,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(deploy::worker(ctx.clone()));
     tokio::spawn(deploy::watch(ctx.clone()));
     tokio::spawn(certs::run(ctx.clone()));
+    tokio::spawn(scheduler::run(ctx.clone()));
 
     #[cfg(unix)]
     {
@@ -162,8 +234,12 @@ async fn serve() -> Result<()> {
     for t in ctx.running().values() {
         t.cancel();
     }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    Ok(())
+    // New visitors already wait for the next start; finish the requests of the
+    // current ones. Live updates never end, so there is a limit.
+    ctx.stopping.cancel();
+    let done = ctx.connections.acquire_many(MAX_CONNECTIONS as u32);
+    _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+    ctx.stats.flush(&ctx).await
 }
 
 async fn reset_password(email: String) -> Result<()> {

@@ -4,23 +4,26 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use bollard::{
     Docker,
+    container::LogOutput,
     errors::Error as DockerError,
     models::{
-        ContainerCreateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount,
-        MountType, NetworkCreateRequest, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
+        ContainerCreateBody, EndpointSettings, ExecConfig, HostConfig, HostConfigLogConfig, Mount,
+        MountType, NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
         VolumeCreateRequest,
     },
+    exec::{ResizeExecOptions, StartExecOptions, StartExecResults},
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder, EventsOptionsBuilder,
         ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-        RemoveImageOptionsBuilder, RemoveVolumeOptions, StopContainerOptionsBuilder,
+        PruneBuildOptionsBuilder, PruneImagesOptionsBuilder, RemoveImageOptionsBuilder, RemoveVolumeOptions, StopContainerOptionsBuilder,
     },
 };
 use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
-use std::{collections::HashMap, net::IpAddr};
+use std::{collections::HashMap, net::IpAddr, pin::Pin, time::Duration};
 
 pub const LABEL_APP: &str = "hosty.app";
 pub const LABEL_DEPLOYMENT: &str = "hosty.deployment";
+pub const LABEL_DATABASE: &str = "hosty.database";
 
 #[derive(Clone, Debug, Default)]
 pub struct RunSpec {
@@ -37,6 +40,10 @@ pub struct RunSpec {
     pub memory_mb: Option<i64>,
     pub app: String,
     pub deployment: String,
+    /// Set for databases, which have no app.
+    pub database: String,
+    /// (port of the server, port of the container)
+    pub publish: Option<(u16, u16)>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Status {
@@ -49,8 +56,18 @@ pub struct Status {
 }
 pub struct Managed {
     pub id: String,
+    /// The app, or the database.
     pub app: String,
+    pub name: String,
+    pub running: bool,
 }
+/// An open shell inside a container.
+pub struct Terminal {
+    pub id: String,
+    pub output: BoxStream<'static, bytes::Bytes>,
+    pub input: Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+}
+const MAX_OUTPUT: usize = 64 * 1024;
 
 #[async_trait]
 pub trait Engine: Send + Sync {
@@ -65,6 +82,16 @@ pub trait Engine: Send + Sync {
     async fn stop(&self, id: &str) -> Result<()>;
     async fn remove(&self, id: &str) -> Result<()>;
     async fn list(&self) -> Result<Vec<Managed>>;
+    async fn databases(&self) -> Result<Vec<Managed>>;
+    async fn pause(&self, id: &str) -> Result<()>;
+    async fn unpause(&self, id: &str) -> Result<()>;
+    /// Runs a shell command in a container: (exit code, last output).
+    async fn exec(&self, id: &str, command: &str, limit: Duration) -> Result<(i64, String)>;
+    async fn terminal(&self, id: &str) -> Result<Terminal>;
+    async fn resize(&self, terminal: &str, columns: u16, rows: u16) -> Result<()>;
+    /// Removes images that no container uses and nothing names, and old build
+    /// data. Returns the bytes freed.
+    async fn clean(&self) -> Result<i64>;
     async fn exposed_ports(&self, image: &str) -> Result<Vec<u16>>;
     async fn pull(&self, image: &str) -> Result<()>;
     async fn tag(&self, image: &str, tag: &str) -> Result<()>;
@@ -88,6 +115,21 @@ fn unchanged(e: &DockerError) -> bool {
 impl RealDocker {
     pub fn connect() -> Result<Self> {
         Ok(Self(Docker::connect_with_local_defaults().context("cannot connect to Docker")?))
+    }
+    async fn labelled(&self, label: &str) -> Result<Vec<Managed>> {
+        let f = HashMap::from([("label".to_string(), vec![label.to_string()])]);
+        let o = ListContainersOptionsBuilder::default().all(true).filters(&f).build();
+        let all = self.0.list_containers(Some(o)).await?.into_iter();
+        Ok(all
+            .filter_map(|c| {
+                Some(Managed {
+                    running: c.state.is_some_and(|s| s.to_string() == "running" || s.to_string() == "paused"),
+                    name: c.names.and_then(|n| n.into_iter().next()).unwrap_or_default().trim_start_matches('/').into(),
+                    id: c.id?,
+                    app: c.labels?.remove(label)?,
+                })
+            })
+            .collect())
     }
 }
 
@@ -141,16 +183,21 @@ impl Engine for RealDocker {
             env: Some(s.env.clone()),
             cmd: (!s.start_cmd.is_empty()).then(|| vec![s.start_cmd.clone()]),
             entrypoint: (!s.start_cmd.is_empty()).then(|| vec!["/bin/sh".into(), "-c".into()]),
-            labels: Some(HashMap::from([
-                (LABEL_APP.into(), s.app.clone()),
-                (LABEL_DEPLOYMENT.into(), s.deployment.clone()),
-            ])),
+            labels: Some(if s.database.is_empty() {
+                HashMap::from([(LABEL_APP.into(), s.app.clone()), (LABEL_DEPLOYMENT.into(), s.deployment.clone())])
+            } else {
+                HashMap::from([(LABEL_DATABASE.into(), s.database.clone())])
+            }),
+            exposed_ports: s.publish.map(|(_, c)| vec![format!("{c}/tcp")]),
             host_config: Some(HostConfig {
                 mounts: Some(mounts.collect()),
                 memory,
                 memory_swap: memory.map(|m| m * 2),
                 nano_cpus: s.cpus.map(|c| (c * 1e9) as i64),
                 pids_limit: Some(4096),
+                port_bindings: s.publish.map(|(host, c)| {
+                    HashMap::from([(format!("{c}/tcp"), Some(vec![PortBinding { host_ip: None, host_port: Some(host.to_string()) }]))])
+                }),
                 network_mode: Some(s.network.clone()),
                 restart_policy: Some(RestartPolicy {
                     name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
@@ -223,20 +270,73 @@ impl Engine for RealDocker {
         }
     }
     async fn list(&self) -> Result<Vec<Managed>> {
-        let f = HashMap::from([("label".to_string(), vec![LABEL_APP.to_string()])]);
-        let o = ListContainersOptionsBuilder::default().all(true).filters(&f).build();
-        Ok(self
-            .0
-            .list_containers(Some(o))
-            .await?
-            .into_iter()
-            .filter_map(|c| {
-                Some(Managed {
-                    id: c.id?,
-                    app: c.labels?.remove(LABEL_APP)?,
-                })
-            })
-            .collect())
+        self.labelled(LABEL_APP).await
+    }
+    async fn databases(&self) -> Result<Vec<Managed>> {
+        self.labelled(LABEL_DATABASE).await
+    }
+    async fn pause(&self, id: &str) -> Result<()> {
+        Ok(self.0.pause_container(id).await?)
+    }
+    async fn unpause(&self, id: &str) -> Result<()> {
+        match self.0.unpause_container(id).await {
+            // Not paused, or gone.
+            Err(e) if !missing(&e) && !matches!(&e, DockerError::DockerResponseServerError { status_code: 409 | 500, .. }) => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+    async fn exec(&self, id: &str, command: &str, limit: Duration) -> Result<(i64, String)> {
+        let x = ExecConfig {
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            cmd: Some(vec!["/bin/sh".into(), "-c".into(), command.into()]),
+            ..Default::default()
+        };
+        let x = self.0.create_exec(id, x).await?.id;
+        let StartExecResults::Attached { mut output, .. } = self.0.start_exec(&x, None).await? else { bail!("cannot read the command's output") };
+        let mut out = vec![];
+        let read = async {
+            while let Some(l) = output.next().await {
+                let Ok(l) = l else { break };
+                out.extend_from_slice(&l.into_bytes());
+                if out.len() > 2 * MAX_OUTPUT {
+                    out.drain(..out.len() - MAX_OUTPUT);
+                }
+            }
+        };
+        let in_time = tokio::time::timeout(limit, read).await.is_ok();
+        let start = out.len().saturating_sub(MAX_OUTPUT);
+        let text = String::from_utf8_lossy(&out[start..]).trim().to_owned();
+        if !in_time {
+            bail!("the command did not finish within {} seconds. {text}", limit.as_secs());
+        }
+        Ok((self.0.inspect_exec(&x).await?.exit_code.unwrap_or(-1), text))
+    }
+    async fn terminal(&self, id: &str) -> Result<Terminal> {
+        let x = ExecConfig {
+            attach_stdin: Some(true),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            tty: Some(true),
+            env: Some(vec!["TERM=xterm-256color".into()]),
+            cmd: Some(vec!["/bin/sh".into(), "-c".into(), "command -v bash >/dev/null && exec bash || exec sh".into()]),
+            ..Default::default()
+        };
+        let x = self.0.create_exec(id, x).await?.id;
+        let o = StartExecOptions { tty: true, ..Default::default() };
+        let StartExecResults::Attached { output, input } = self.0.start_exec(&x, Some(o)).await? else { bail!("cannot open a terminal") };
+        let output = output.take_while(|l| std::future::ready(l.is_ok())).filter_map(|l| async { l.ok().map(LogOutput::into_bytes) }).boxed();
+        Ok(Terminal { id: x, output, input })
+    }
+    async fn resize(&self, terminal: &str, columns: u16, rows: u16) -> Result<()> {
+        Ok(self.0.resize_exec(terminal, ResizeExecOptions { height: rows, width: columns }).await?)
+    }
+    async fn clean(&self) -> Result<i64> {
+        let f = HashMap::from([("dangling", vec!["true"])]);
+        let images = self.0.prune_images(Some(PruneImagesOptionsBuilder::default().filters(&f).build())).await?;
+        let f = HashMap::from([("until", vec!["168h"])]);
+        let build = self.0.prune_build(Some(PruneBuildOptionsBuilder::default().all(true).filters(&f).build())).await?;
+        Ok(images.space_reclaimed.unwrap_or(0) + build.space_reclaimed.unwrap_or(0))
     }
     async fn exposed_ports(&self, image: &str) -> Result<Vec<u16>> {
         let i = self.0.inspect_image(image, None::<bollard::query_parameters::InspectImageOptions>).await?;
