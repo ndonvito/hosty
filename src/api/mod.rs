@@ -218,11 +218,9 @@ async fn state(State(ctx): Cx, headers: HeaderMap) -> Out {
     if let Some(t) = cookie(&headers).map(str::to_owned) {
         user = ctx.db.read(move |c| auth::session_user(c, &t)).await?;
     }
-    Ok(Json(json!({
-        "setup_needed": user_count(&ctx).await? == 0,
-        "user": user,
-        "version": env!("CARGO_PKG_VERSION"),
-    })))
+    // Strangers do not need to know which version runs here.
+    let version = user.as_ref().map(|_| env!("CARGO_PKG_VERSION"));
+    Ok(Json(json!({"setup_needed": user_count(&ctx).await? == 0, "user": user, "version": version})))
 }
 
 pub fn check_password(p: &str) -> Result<()> {

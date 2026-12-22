@@ -29,6 +29,7 @@ fn same_origin(h: &HeaderMap) -> Result<(), ApiError> {
 async fn app(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, h: HeaderMap, Path(id): Path<String>, ws: WebSocketUpgrade) -> Result<Response, ApiError> {
     same_origin(&h)?;
     let a = apps::load(&ctx, &u, &id).await?;
+    apps::compose_needs_admin(&a, &u)?;
     audit(&ctx, &u, &v, "opened terminal", &a.name).await?;
     Ok(open(ctx, ws, h, a.container_id.context("deploy the app first")?, a.project_id))
 }

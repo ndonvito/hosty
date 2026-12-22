@@ -28,7 +28,7 @@
   async function load() {
     try {
       d = await get<Detail>(`/apps/${id}`);
-      shared.app = { name: d.app.name, project: d.project };
+      shared.app = { name: d.app.name, project: d.project, compose: d.app.build_type === 'compose' || d.app.source_kind === 'compose' };
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) gone = true;
       else say((e as Error).message, true);

@@ -64,6 +64,8 @@
       ].filter((g): g is [string, Item[]] => g[1].length > 0);
     const a = `/apps/${parts[1]}`;
     const edit = (...i: Item[]) => (can.deploy ? i : []);
+    // Commands in a Compose app may reach the server's own files.
+    const command = (...i: Item[]) => (can.admin || !shared.app?.compose ? edit(...i) : []);
     return [
       ['', [[a, 'General', LayoutGrid]]],
       ['Configuration', [
@@ -71,10 +73,11 @@
         [`${a}/domains`, 'Domains', Globe],
         ...edit([`${a}/variables`, 'Environment variables', Variable]),
         [`${a}/storage`, 'Storage', HardDrive],
-        ...edit([`${a}/crons`, 'Cron jobs', Clock], [`${a}/resources`, 'Health and resources', Cpu], [`${a}/protection`, 'Protection', Shield], [`${a}/advanced`, 'Advanced', Sliders]),
+        ...command([`${a}/crons`, 'Cron jobs', Clock]),
+        ...edit([`${a}/resources`, 'Health and resources', Cpu], [`${a}/protection`, 'Protection', Shield], [`${a}/advanced`, 'Advanced', Sliders]),
       ]],
       ['Deploy', [[`${a}/deployments`, 'Deployments', Rocket]]],
-      ['Observe', [[`${a}/analytics`, 'Analytics', ChartLine], [`${a}/monitoring`, 'Monitoring', Gauge], [`${a}/logs`, 'Logs', ScrollText], ...edit([`${a}/terminal`, 'Terminal', Terminal])]],
+      ['Observe', [[`${a}/analytics`, 'Analytics', ChartLine], [`${a}/monitoring`, 'Monitoring', Gauge], [`${a}/logs`, 'Logs', ScrollText], ...command([`${a}/terminal`, 'Terminal', Terminal])]],
     ];
   });
   const active = (href: string) => shared.path === href || (href === '/' && ['new', 'templates', 'new-database'].includes(parts[0]));

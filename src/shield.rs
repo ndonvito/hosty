@@ -103,7 +103,7 @@ impl Drop for Connection {
 }
 
 /// One home connection usually owns a whole /64 of IPv6.
-fn key(ip: IpAddr) -> IpAddr {
+pub fn key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v) => Ipv6Addr::from_bits(v.to_bits() & (!0u128 << 64)).into(),
         v4 => v4,

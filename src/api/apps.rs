@@ -56,7 +56,9 @@ pub async fn load(ctx: &Ctx, u: &User, id: &str) -> Result<App, ApiError> {
 }
 /// A Compose file can mount any folder of the server or run privileged, so
 /// everything that shapes one is for admins.
-fn compose_needs_admin(a: &App, u: &User) -> Result<(), ApiError> {
+/// Also covers anything that runs commands in them: a Compose file may mount
+/// folders of the server, so a shell there can reach more than the app.
+pub fn compose_needs_admin(a: &App, u: &User) -> Result<(), ApiError> {
     if compose::is(a) && u.role < Role::Admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "only admins can change apps that use Compose".into()));
     }
@@ -714,6 +716,7 @@ impl Cron {
 }
 async fn cron_add(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<Cron>) -> Out {
     let app = load(&ctx, &u, &id).await?;
+    compose_needs_admin(&app, &u)?;
     b.check()?;
     ctx.db
         .write(move |c| {
@@ -738,6 +741,7 @@ async fn my_cron(ctx: &Ctx, u: &User, app: &str, id: &str) -> Result<App, ApiErr
 }
 async fn cron_edit(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path((id, cid)): Path<(String, String)>, Json(b): Json<Cron>) -> Out {
     let app = my_cron(&ctx, &u, &id, &cid).await?;
+    compose_needs_admin(&app, &u)?;
     b.check()?;
     ctx.db.write(move |c| Ok(c.execute("UPDATE crons SET schedule=?,command=?,enabled=? WHERE id=?", params![b.schedule.trim(), b.command.trim(), b.enabled, cid])?)).await?;
     audit(&ctx, &u, &v, "changed cron job", &app.name).await?;
@@ -750,7 +754,7 @@ async fn cron_remove(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extens
     ok()
 }
 async fn cron_run(State(ctx): Cx, Deployer(u): Deployer, Path((id, cid)): Path<(String, String)>) -> Out {
-    my_cron(&ctx, &u, &id, &cid).await?;
+    compose_needs_admin(&my_cron(&ctx, &u, &id, &cid).await?, &u)?;
     tokio::spawn(async move {
         if let Err(e) = crate::scheduler::run_cron(&ctx, &cid).await {
             tracing::warn!("cron job failed: {e:#}");

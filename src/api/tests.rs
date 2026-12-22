@@ -264,7 +264,8 @@ const HOST: &str = "my-site.10-1-2-3.sslip.io";
 #[tokio::test]
 async fn setup_login_and_access_rules() {
     let s = Server::bare().await;
-    assert_eq!(s.ok("GET", "/api/state", json!({})).await["setup_needed"], true);
+    let state = s.ok("GET", "/api/state", json!({})).await;
+    assert_eq!((&state["setup_needed"], &state["version"]), (&json!(true), &json!(null)));
     let bad = json!({"token": "nope", "email": "a@b.co", "password": "correct horse"});
     assert_eq!(s.call("POST", "/api/setup", bad).await.0, 403);
     assert_eq!(s.call("GET", "/api/overview", json!({})).await.0, 401);
@@ -661,11 +662,19 @@ async fn only_admins_shape_compose_apps() {
     let new = json!({"project_id": p, "name": "Stack", "compose": file});
     let (app, _) = s.app(json!({})).await;
     let stack = s.ok("POST", "/api/apps", new.clone()).await["id"].as_str().unwrap().to_owned();
+    let job = json!({"schedule": "0 4 * * *", "command": "rm -r /host", "enabled": true});
+    let crons = format!("/api/apps/{stack}/crons");
+    s.ok("POST", &crons, job.clone()).await;
+    let one = format!("{crons}/{}", s.ok("GET", &crons, json!({})).await[0]["id"].as_str().unwrap());
     s.ctx.db.write(|c| Ok(c.execute("UPDATE users SET role='deployer'", [])?)).await.unwrap();
     assert_eq!(s.call("POST", "/api/apps", new).await.0, 403);
     assert_eq!(s.call("POST", "/api/apps", json!({"project_id": p, "name": "G", "repo_url": "https://x.com/a/b", "branch": "main", "build_type": "compose"})).await.0, 403);
     for (id, body) in [(&stack, json!({"name": "other"})), (&stack, json!({"compose": file})), (&app, json!({"build_type": "compose"}))] {
         assert_eq!(s.call("PATCH", &format!("/api/apps/{id}"), body).await.0, 403);
+    }
+    // Commands would run inside containers that may see the server's files.
+    for (method, path) in [("POST", &crons), ("PATCH", &one), ("POST", &one)] {
+        assert_eq!(s.call(method, path, job.clone()).await.0, 403);
     }
     // A variable could end up in a folder that is mounted.
     assert_eq!(s.call("PUT", &format!("/api/apps/{stack}/env"), json!({"A": "/"})).await.0, 403);

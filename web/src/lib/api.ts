@@ -1,6 +1,6 @@
 export type Role = 'viewer' | 'deployer' | 'admin';
 export interface User { id: string; email: string; role: Role; totp: boolean; projects: string[] | null }
-export interface State { setup_needed: boolean; user: User | null; version: string }
+export interface State { setup_needed: boolean; user: User | null; version: string | null }
 export interface Project { id: string; name: string }
 export interface Deployment {
   id: string; app_id: string; status: 'queued' | 'running' | 'live' | 'superseded' | 'failed' | 'canceled';

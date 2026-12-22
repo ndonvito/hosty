@@ -1,4 +1,4 @@
-use crate::{crypto, db::now};
+use crate::{crypto, db::now, shield::key};
 use anyhow::{Result, anyhow};
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
@@ -147,7 +147,7 @@ impl LoginGuard {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn retry_after(&self, ip: IpAddr) -> Option<u64> {
-        let (n, at) = *self.map().get(&ip)?;
+        let (n, at) = *self.map().get(&key(ip))?;
         if n < FREE_TRIES {
             return None;
         }
@@ -162,11 +162,11 @@ impl LoginGuard {
                 m.clear();
             }
         }
-        let e = m.entry(ip).or_insert((0, Instant::now()));
+        let e = m.entry(key(ip)).or_insert((0, Instant::now()));
         *e = (e.0 + 1, Instant::now());
     }
     pub fn succeeded(&self, ip: IpAddr) {
-        self.map().remove(&ip);
+        self.map().remove(&key(ip));
     }
 }
 
@@ -204,5 +204,11 @@ mod tests {
         assert!(g.retry_after("9.9.9.9".parse().unwrap()).is_none());
         g.succeeded(ip);
         assert!(g.retry_after(ip).is_none());
+        // One customer usually holds a whole /64 of IPv6 addresses.
+        for i in 1..=5 {
+            g.failed(format!("2001:db8::{i}").parse().unwrap());
+        }
+        assert!(g.retry_after("2001:db8::ffff".parse().unwrap()).is_some());
+        assert!(g.retry_after("2001:db8:0:1::1".parse().unwrap()).is_none());
     }
 }
