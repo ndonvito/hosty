@@ -47,7 +47,7 @@ The installer adds swap, Docker and the services, and offers to secure the serve
 | Data | `/var/lib/hosty` |
 | Key for all stored secrets | `/etc/hosty/master.key`. **Keep a copy somewhere safe**: backups are useless without it. |
 | Log | `journalctl -u hosty` |
-| Check the installation | `hosty doctor` |
+| Check the installation | `sudo hosty doctor` |
 | Locked out | `sudo hosty reset-password you@example.com` |
 
 `uninstall.sh` removes hosty and keeps your data. With `--delete-everything` it deletes that too.

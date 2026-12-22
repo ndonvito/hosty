@@ -166,6 +166,11 @@ fn main() -> Result<()> {
     // The journal adds its own timestamps.
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).without_time().with_ansi(false).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if matches!(args.first().map(String::as_str), Some("reset-password" | "doctor" | "upgrade" | "restore-points" | "restore" | "restore-backup")) {
+        // SAFETY: this only asks for a number.
+        anyhow::ensure!(unsafe { libc::geteuid() } == 0, "run this with sudo");
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)))
         .enable_all()
