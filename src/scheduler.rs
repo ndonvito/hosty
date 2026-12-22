@@ -287,7 +287,7 @@ async fn news(ctx: &Ctx) -> Result<()> {
     let last = upgrade::status(&ctx.cfg)["last"].take();
     let at = last["at"].to_string();
     if last["state"] == "failed" && last["at"].as_i64().is_some_and(|a| a > now() - 3600) && ctx.db.setting("upgrade_failed").await?.as_deref() != Some(&at) {
-        notify::send(ctx, Event::Server, Level::Bad, About::Server, "Upgrading hosty failed", last["message"].as_str().unwrap_or_default());
+        notify::send(ctx, Event::Server, Level::Bad, About::Upgrade, "Upgrading hosty failed", last["message"].as_str().unwrap_or_default());
         ctx.db.set_setting("upgrade_failed", at).await?;
     }
     Ok(())

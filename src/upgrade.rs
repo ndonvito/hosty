@@ -1,7 +1,7 @@
 //! In-place upgrades and restore points. The work itself is done by a shell
 //! script outside this process (packaging/lib/restore-point), because it has to
 //! go on when hosty stops, and to work when hosty does not start.
-use crate::{Ctx, config::Config, db::now};
+use crate::{Ctx, config::Config, db::now, notify};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,8 +52,18 @@ pub async fn latest(cfg: &Config) -> Result<String> {
 /// Looks for a new version and remembers it, so the panel can offer it.
 pub async fn look(ctx: &Ctx) -> Result<String> {
     let v = latest(&ctx.cfg).await?;
-    ctx.db.set_setting("latest_version", v.clone()).await?;
+    found(ctx, &v).await?;
     Ok(v)
+}
+/// Remembers the newest version, and tells about it once.
+pub async fn found(ctx: &Ctx, v: &str) -> Result<()> {
+    let before = ctx.db.setting("latest_version").await?;
+    ctx.db.set_setting("latest_version", v.into()).await?;
+    if newer(v, VERSION) && before.as_deref() != Some(v) {
+        let text = format!("This server runs {VERSION}. Install it under Upgrades; your sites stay online.");
+        notify::send(ctx, notify::Event::News, notify::Level::Info, notify::About::Upgrade, &format!("hosty {v} is available"), &text);
+    }
+    Ok(())
 }
 /// The version to offer, if a newer one was found.
 pub async fn offer(ctx: &Ctx) -> Result<Option<String>> {

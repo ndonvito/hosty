@@ -258,14 +258,18 @@ async fn connection(
     }
 }
 
+/// What visitors see when hosty answers instead of an app. It names nobody, so
+/// it fits every site. All text is ours, so nothing has to be escaped.
 fn page(status: StatusCode, title: &str, text: &str) -> Response<Body> {
-    let html = format!(
-        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>\
-         <title>{title}</title><style>:root{{color-scheme:light dark}}body{{font:16px/1.5 system-ui;\
-         display:grid;place-content:center;min-height:90vh;margin:0 24px;max-width:none}}\
-         main{{max-width:28rem}}h1{{font-size:1.4rem;margin:0}}p{{opacity:.75}}</style>\
-         <main><h1>{title}</h1><p>{text}</p></main>"
-    );
+    // These often end by themselves, for example after a restart.
+    let retry = matches!(status, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE);
+    let (refresh, note) = if retry { ("<meta http-equiv=refresh content=20>", "<p class=n>This page tries again by itself.</p>") } else { ("", "") };
+    let html = include_str!("error.html")
+        .replace("{refresh}", refresh)
+        .replace("{code}", status.as_str())
+        .replace("{title}", title)
+        .replace("{text}", text)
+        .replace("{note}", note);
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -285,7 +289,7 @@ fn redirect(status: StatusCode, to: &str) -> Response<Body> {
     r
 }
 fn slow_down(status: StatusCode, secs: u64) -> Response<Body> {
-    let mut r = page(status, "Slow down", "Too many requests from your address. Please try again later.");
+    let mut r = page(status, "Too many requests", "Many requests came from your address in a short time. Wait a moment, then try again.");
     r.headers_mut().insert(header::RETRY_AFTER, secs.into());
     r
 }
@@ -344,8 +348,8 @@ async fn handle(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: IpAddr, entry: Ent
     let Some(route) = route else {
         return page(
             StatusCode::NOT_FOUND,
-            "Nothing here yet",
-            "This address points to a hosty server, but no app uses it.",
+            "There is no site here",
+            "The address works, but no site uses it. Check it for typing mistakes. If it is yours, add it to your app under Domains.",
         );
     };
     if entry == Entry::Http && route.https && ctx.certs.has(&host) {
@@ -374,7 +378,7 @@ async fn handle(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: IpAddr, entry: Ent
                 Verdict::Slow(s) => return slow_down(StatusCode::TOO_MANY_REQUESTS, s),
                 Verdict::Banned(s) => return slow_down(StatusCode::FORBIDDEN, s),
                 Verdict::Blocked => {
-                    return page(StatusCode::FORBIDDEN, "Blocked", "This request is not allowed.");
+                    return page(StatusCode::FORBIDDEN, "Not allowed", "This site does not answer requests like this one.");
                 }
             }
             let (path, agent) = (path.to_owned(), ua.to_owned());
@@ -437,7 +441,7 @@ async fn forward(
 ) -> Response<Body> {
     let guard = InFlight::new(&app.in_flight);
     let Some(addr) = app.addr else {
-        return page(StatusCode::SERVICE_UNAVAILABLE, "App not running", "This app is stopped or has not been deployed yet.");
+        return page(StatusCode::SERVICE_UNAVAILABLE, "This site is offline", "It is stopped or has not been published yet. If it is yours, start it in your panel.");
     };
     let upgrade = (req.version() == Version::HTTP_11 && req.method() == Method::GET)
         .then(|| req.headers().get(header::UPGRADE).cloned())
@@ -446,7 +450,7 @@ async fn forward(
 
     let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
     let Ok(uri) = format!("http://{addr}{path}").parse() else {
-        return page(StatusCode::BAD_REQUEST, "Bad request", "The address is not valid.");
+        return page(StatusCode::BAD_REQUEST, "This address is not valid", "Check it for typing mistakes.");
     };
     let (mut parts, body) = req.into_parts();
     parts.uri = uri;
@@ -482,7 +486,7 @@ async fn forward(
         Ok(r) => r,
         Err(e) => {
             tracing::debug!("{} did not answer: {e}", app.app_id);
-            return page(StatusCode::BAD_GATEWAY, "App not responding", "The app did not answer. If you own it, check its logs.");
+            return page(StatusCode::BAD_GATEWAY, "This site is not answering", "It may be starting or have a problem. If it is yours, its logs show more.");
         }
     };
     if res.status() == StatusCode::SWITCHING_PROTOCOLS

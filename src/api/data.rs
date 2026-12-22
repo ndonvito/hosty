@@ -102,7 +102,7 @@ async fn connection(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String
 
 async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<Value>) -> Out {
     let mut d = load(&ctx, &u, &id).await?;
-    let before = (d.mem_limit_mb, d.public_port);
+    let before = (d.mem_limit_mb, d.cpu_limit, d.public_port);
     if let Some(n) = b["name"].as_str() {
         d.name = settings::check_name(n)?;
     }
@@ -110,6 +110,12 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
         d.mem_limit_mb = m.as_i64();
         if d.mem_limit_mb.is_some_and(|m| !(64..=4_000_000).contains(&m)) {
             return Err(ApiError(StatusCode::BAD_REQUEST, "a database needs at least 64 MB".into()));
+        }
+    }
+    if let Some(x) = b.get("cpu_limit") {
+        d.cpu_limit = x.as_f64();
+        if d.cpu_limit.is_some_and(|x| !(0.05..=256.).contains(&x)) {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "enter a CPU limit of at least 0.05".into()));
         }
     }
     if let Some(p) = b.get("public_port") {
@@ -122,18 +128,18 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
             if p < 1024 || p == ctx.cfg.panel.port() {
                 return Err(ApiError(StatusCode::BAD_REQUEST, "choose a port between 1024 and 65535 that hosty does not use".into()));
             }
-            if before.1 != Some(p) && std::net::TcpListener::bind(("0.0.0.0", p)).is_err() {
+            if before.2 != Some(p) && std::net::TcpListener::bind(("0.0.0.0", p)).is_err() {
                 return Err(ApiError(StatusCode::BAD_REQUEST, format!("port {p} is already in use")));
             }
         }
     }
     let (i, name) = (id.clone(), d.name.clone());
-    let changed = before != (d.mem_limit_mb, d.public_port);
+    let changed = before != (d.mem_limit_mb, d.cpu_limit, d.public_port);
     ctx.db
         .write(move |c| {
             let taken: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM databases WHERE public_port=? AND id<>?)", params![d.public_port, i], |r| r.get(0))?;
             ensure!(!taken, "another database uses this port");
-            c.execute("UPDATE databases SET name=?,mem_limit_mb=?,public_port=? WHERE id=?", params![d.name, d.mem_limit_mb, d.public_port, i])?;
+            c.execute("UPDATE databases SET name=?,mem_limit_mb=?,cpu_limit=?,public_port=? WHERE id=?", params![d.name, d.mem_limit_mb, d.cpu_limit, d.public_port, i])?;
             Ok(())
         })
         .await?;

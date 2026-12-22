@@ -46,6 +46,7 @@ pub struct Database {
     pub state: String,
     pub error: String,
     pub mem_limit_mb: Option<i64>,
+    pub cpu_limit: Option<f64>,
     pub public_port: Option<u16>,
     pub created_at: i64,
 }
@@ -65,6 +66,7 @@ impl Database {
             state: r.get("state")?,
             error: r.get("error")?,
             mem_limit_mb: r.get("mem_limit_mb")?,
+            cpu_limit: r.get("cpu_limit")?,
             public_port: r.get("public_port")?,
             created_at: r.get("created_at")?,
         })
@@ -135,6 +137,7 @@ fn spec(d: &Database, password: &str) -> Result<RunSpec> {
         start_cmd: cmd,
         volumes: vec![(d.docker_volume.clone(), e.path.into())],
         memory_mb: d.mem_limit_mb,
+        cpus: d.cpu_limit,
         database: d.id.clone(),
         publish: d.public_port.map(|p| (p, e.port)),
         ..Default::default()

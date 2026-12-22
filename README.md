@@ -7,7 +7,7 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 ## What it does
 
 **Apps**
-- From GitHub, any Git server, a Docker image, a Compose file, or one of 22 templates (WordPress, Ghost, Nextcloud, n8n, Umami and more).
+- From GitHub, any Git server, a Docker image, a Compose file, or one of 22 templates (WordPress, Ghost, Nextcloud, n8n, Umami and more), which say beforehand whether they fit your server.
 - Pick a branch; every push to it deploys. Pull requests can get their own temporary copy.
 - Builds with your Dockerfile, with Railpack (detects the language), or as a static site.
 - Deploys without downtime, returns to the old version when the new one fails, and rolls back in one click.

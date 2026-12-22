@@ -11,6 +11,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002_core.sql"),
     include_str!("../migrations/003_scopes.sql"),
     include_str!("../migrations/004_tokens.sql"),
+    include_str!("../migrations/005_database_cpu.sql"),
 ];
 
 /// One writer connection and two readers. SQLite in WAL mode lets readers work

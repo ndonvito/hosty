@@ -30,14 +30,54 @@ pub struct Template {
     start_cmd: String,
     #[serde(default)]
     health_path: String,
+    /// Memory and disk in MB for a quiet installation, with its database. Measured.
+    memory_mb: u64,
+    disk_mb: u64,
     /// What to know after the start, such as the first login.
     #[serde(default)]
     note: String,
 }
 pub static ALL: LazyLock<Vec<Template>> = LazyLock::new(|| serde_json::from_str(include_str!("../../templates.json")).expect("templates.json is checked by a test"));
 
-async fn list(_: Viewer) -> Out {
-    Ok(Json(json!(*ALL)))
+/// Room that has to stay free on the disk, in MB. Upgrades need it too.
+const SPARE_DISK: u64 = 1000;
+
+/// Whether a template suits a server, and why not. Sizes in MB; memory and disk
+/// are (free, all). It only informs: an app may use less than expected.
+fn fit(t: &Template, memory: Option<(u64, u64)>, disk: Option<(u64, u64)>) -> (&'static str, String) {
+    if let Some((_, all)) = memory
+        && t.memory_mb > all * 3 / 4
+    {
+        return ("no", format!("It needs about {} MB of memory, and this server has {all} MB in all.", t.memory_mb));
+    }
+    if let Some((free, _)) = disk
+        && t.disk_mb + SPARE_DISK > free
+    {
+        return ("no", format!("It needs about {} MB of disk, and {free} MB are free. Some room has to stay free for upgrades and builds.", t.disk_mb));
+    }
+    if let Some((free, _)) = memory
+        && t.memory_mb > free
+    {
+        return ("tight", format!("It needs about {} MB of memory, and {free} MB are free. The server may become slow.", t.memory_mb));
+    }
+    if memory.is_none() || disk.is_none() {
+        return ("unknown", String::new());
+    }
+    ("yes", String::new())
+}
+
+async fn list(State(ctx): Cx, _: Viewer) -> Out {
+    let s = crate::monitor::server(&ctx.cfg.data_dir);
+    let free = |x: Option<(u64, u64)>| x.map(|(used, all)| (all.saturating_sub(used) >> 20, all >> 20));
+    let (memory, disk) = (free(s.memory), free(s.disk));
+    let all = ALL.iter().map(|t| {
+        let mut v = json!(t);
+        let (fits, why) = fit(t, memory, disk);
+        v["fits"] = json!(fits);
+        v["why"] = json!(why);
+        v
+    });
+    Ok(Json(all.collect()))
 }
 
 #[derive(Deserialize)]
@@ -120,9 +160,20 @@ fn fill(ctx: &Ctx, text: &str, host: &str, db: Option<&Database>) -> Result<Stri
 mod check {
     use super::*;
     #[test]
+    fn says_what_fits() {
+        let t = Template { memory_mb: 600, disk_mb: 2000, ..serde_json::from_value(json!(ALL[0])).unwrap() };
+        let is = |memory, disk| fit(&t, memory, disk).0;
+        assert_eq!(is(Some((1500, 2000)), Some((9000, 20000))), "yes");
+        assert_eq!(is(Some((500, 2000)), Some((9000, 20000))), "tight");
+        assert_eq!(is(Some((600, 700)), Some((9000, 20000))), "no", "the system needs memory too");
+        assert_eq!(is(Some((1500, 2000)), Some((2500, 20000))), "no");
+        assert_eq!(is(None, None), "unknown");
+    }
+    #[test]
     fn templates_are_valid() {
         let mut ids = std::collections::HashSet::new();
         for t in ALL.iter() {
+            assert!(t.memory_mb > 0 && t.disk_mb > 0, "{}", t.id);
             assert!(ids.insert(&t.id) && t.port > 0 && t.image.contains(':'), "{}", t.id);
             assert!(t.database.is_empty() || databases::engine(&t.database).is_ok(), "{}", t.id);
             assert!(!t.database.is_empty() || t.env.values().all(|v| !v.contains("{db.")), "{}", t.id);

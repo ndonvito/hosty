@@ -1068,6 +1068,56 @@ async fn a_new_version_is_offered_to_admins() {
     assert!(offer().await.is_null());
 }
 
+#[tokio::test]
+async fn databases_get_cpu_limits() {
+    let s = Server::new().await;
+    let project = s.ok("GET", "/api/overview", json!({})).await["projects"][0]["id"].clone();
+    let id = s.ok("POST", "/api/databases", json!({"project_id": project, "name": "Data", "engine": "redis", "version": "8"})).await["id"].as_str().unwrap().to_owned();
+    let p = format!("/api/databases/{id}");
+    s.ok("PATCH", &p, json!({"cpu_limit": 0.5})).await;
+    assert_eq!(s.ok("GET", &p, json!({})).await["database"]["cpu_limit"], 0.5);
+    // Leaving it out keeps it; null removes it.
+    s.ok("PATCH", &p, json!({"name": "Cache"})).await;
+    assert_eq!(s.ok("GET", &p, json!({})).await["database"]["cpu_limit"], 0.5);
+    s.ok("PATCH", &p, json!({"cpu_limit": null})).await;
+    assert!(s.ok("GET", &p, json!({})).await["database"]["cpu_limit"].is_null());
+    assert_eq!(s.call("PATCH", &p, json!({"cpu_limit": 0})).await.0, 400);
+}
+
+#[tokio::test]
+async fn a_new_version_is_told_once() {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/x", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, Router::new().route("/x", post(async move |Json(v): Json<Value>| g.lock().unwrap().push(v)))).await });
+    let s = Server::new().await;
+    s.ok("POST", "/api/channels", json!({"kind": "webhook", "name": "Mine", "events": ["news"], "projects": null, "url": url})).await;
+    got.lock().unwrap().clear();
+    for v in ["0.0.1", crate::upgrade::VERSION, "98.0.0", "98.0.0", "99.0.0"] {
+        crate::upgrade::found(&s.ctx, v).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let titles: Vec<_> = got.lock().unwrap().iter().map(|v| v["title"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(titles, ["hosty 98.0.0 is available", "hosty 99.0.0 is available"]);
+}
+
+#[tokio::test]
+async fn visitors_get_a_readable_error_page() {
+    let s = Server::new().await;
+    let (status, body) = s.visit("nobody.example.com", "/").await;
+    assert_eq!(status, 404);
+    assert!(body.contains("There is no site here") && !body.contains("http-equiv=refresh"), "{body}");
+    for hole in ["{refresh}", "{code}", "{title}", "{text}", "{note}"] {
+        assert!(!body.contains(hole), "{hole}");
+    }
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    s.ok("POST", &format!("/api/apps/{app}/actions/stop"), json!({})).await;
+    let (status, body) = s.visit(HOST, "/").await;
+    assert!(status == 503 && body.contains("This site is offline") && body.contains("http-equiv=refresh"), "{status} {body}");
+}
+
 /// Not a test: serves the dashboard with fake containers, for trying the
 /// interface without Linux or Docker. Run with:
 ///   cargo test demo -- --ignored --nocapture

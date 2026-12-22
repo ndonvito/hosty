@@ -124,7 +124,9 @@
       {:else if shared.path === '/settings/activity'}<Activity />
       {:else if parts[0] === 'protection'}<Protection />
       {:else if parts[0] === 'settings'}<Settings tab={parts[1] ?? ''} />
-      {:else}<Page title="Page not found"><p><a class="link" href="/">Go to your apps</a></p></Page>{/if}
+      {:else}<Page title="This page does not exist" sub="The link may be old, or the address has a typing mistake.">
+        <div class="flex flex-wrap gap-2"><a class="btn btn-main" href="/">Go to the dashboard</a><button class="btn" onclick={find}>Search</button></div>
+      </Page>{/if}
     </div>
   </div>
   <dialog bind:this={sheet} closedby="any" aria-label="Menu" onclose={() => (shared.menu = false)} class="m-0 h-dvh max-h-none w-72 max-w-[85vw] border-r border-line text-ink">

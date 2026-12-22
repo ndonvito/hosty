@@ -39,7 +39,7 @@ export interface Dns { ok: boolean; cloudflare: boolean; found: string[]; expect
 
 export interface Database {
   id: string; project_id: string; name: string; slug: string; engine: string; version: string; docker_volume: string; container_id: string | null;
-  desired: 'running' | 'stopped'; state: 'creating' | 'ready' | 'failed'; error: string; mem_limit_mb: number | null; public_port: number | null; created_at: number;
+  desired: 'running' | 'stopped'; state: 'creating' | 'ready' | 'failed'; error: string; mem_limit_mb: number | null; cpu_limit: number | null; public_port: number | null; created_at: number;
 }
 export interface Backup {
   id: string; kind: 'database' | 'volume' | 'server'; target: string; name: string; engine: string; place: string; plan: string; size: number;

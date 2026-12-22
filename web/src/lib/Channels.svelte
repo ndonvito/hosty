@@ -27,7 +27,7 @@
     ['backup', 'A backup failed'],
     ['backup_done', 'A backup was made'],
     ['server', 'The server needs attention: disk, memory, failed upgrades', true],
-    ['news', 'The server restarted, or hosty was upgraded', true],
+    ['news', 'The server restarted, hosty was upgraded, or a new version is out', true],
   ];
   const usual = ['deployed', 'deploy_failed', 'down', 'certificate', 'backup', 'server', 'news'];
   const empty = { kind: 'discord', name: '', url: '', secret: '', to: '', from: '', smtp: '', username: '' };

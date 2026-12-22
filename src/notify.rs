@@ -40,6 +40,8 @@ pub enum Level {
 #[derive(Clone, Debug)]
 pub enum About {
     Server,
+    /// Versions of hosty.
+    Upgrade,
     App(String),
     Database(String),
     /// By its Docker name.
@@ -60,6 +62,7 @@ impl About {
     async fn find(&self, ctx: &Ctx, event: Event) -> Result<(Option<(String, String)>, String)> {
         let (from, id, page) = match self {
             Self::Server => return Ok((None, if event == Event::Backup || event == Event::BackupDone { "/backups" } else { "/monitoring" }.into())),
+            Self::Upgrade => return Ok((None, "/settings/upgrades".into())),
             Self::App(i) => ("apps x WHERE x.id=?", i, if matches!(event, Event::Down) { "/logs" } else if event == Event::Cron { "/crons" } else { "/deployments" }),
             Self::Database(i) => ("databases x WHERE x.id=?", i, if matches!(event, Event::Down) { "/logs" } else { "/backups" }),
             Self::Volume(n) => ("apps x JOIN volumes v ON v.app_id=x.id WHERE v.docker_name=?", n, "/storage"),

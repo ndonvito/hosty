@@ -55,7 +55,7 @@
     const mem = u.now?.memory == null ? undefined : size(u.now.memory);
     const net = u.now?.network?.map((n) => size(n).join(' '));
     return [
-      { label: 'CPU', icon: Cpu, value: u.cpu?.toFixed(1) ?? '–', unit: '%', part: (u.cpu ?? 0) / 100, note: 'of one core' },
+      { label: 'CPU', icon: Cpu, value: u.cpu?.toFixed(1) ?? '–', unit: '%', part: (u.cpu ?? 0) / 100 / (d?.database.cpu_limit ?? 1), note: d?.database.cpu_limit ? `limited to ${d.database.cpu_limit} cores` : 'of one core' },
       { label: 'Memory', icon: MemoryStick, value: mem?.[0] ?? '–', unit: mem?.[1], part: limit ? (u.now?.memory ?? 0) / limit : undefined, note: limit ? `of ${size(limit).join(' ')}` : 'no limit set' },
       { label: 'Network', icon: Network, value: net?.[0].split(' ')[0] ?? '–', unit: net?.[0].split(' ')[1], note: net ? `received, ${net[1]} sent` : 'received' },
     ];
@@ -76,12 +76,13 @@
   let variable = $state('DATABASE_URL');
   let name = $state('');
   let mem = $state<number | null>(null);
+  let cores = $state<number | null>(null);
   let open = $state<number | null>(null);
   let filled = '';
   $effect(() => {
     if (!d || filled === tab) return;
     filled = tab;
-    ({ name, mem_limit_mb: mem, public_port: open } = d.database);
+    ({ name, mem_limit_mb: mem, cpu_limit: cores, public_port: open } = d.database);
   });
   let remove = $state<Dialog>();
   let data = $state(false);
@@ -115,12 +116,13 @@
     {:else if tab === 'settings'}
       {#snippet submit()}<button class="btn btn-main" form="db-settings">Save</button>{/snippet}
       <form class="flex flex-col gap-6" id="db-settings" onsubmit={(e) => { e.preventDefault(); attempt(async () => {
-        await api('PATCH', `/databases/${id}`, { name, mem_limit_mb: mem || null, ...(can.admin ? { public_port: open || null } : {}) }); await load();
+        await api('PATCH', `/databases/${id}`, { name, mem_limit_mb: mem || null, cpu_limit: cores || null, ...(can.admin ? { public_port: open || null } : {}) }); await load();
       }, 'Saved'); }}>
         <Frame title="General" main save={can.admin ? undefined : submit}>
           <div class="grid gap-5 sm:grid-cols-2">
             <div class="field"><label for="dn">Name</label><input class="input" id="dn" required maxlength="60" bind:value={name} /></div>
-            <div class="field"><label for="dm">Memory limit (MB)</label><input class="input" id="dm" type="number" min="64" placeholder="None" bind:value={mem} /><p class="hint">Changing it restarts the database.</p></div>
+            <div class="field"><label for="dm">Memory limit (MB)</label><input class="input" id="dm" type="number" min="64" placeholder="None" bind:value={mem} /><p class="hint">Changing a limit restarts the database.</p></div>
+            <div class="field"><label for="dc">CPU limit (cores)</label><input class="input" id="dc" type="number" min="0.05" step="0.05" placeholder="None" bind:value={cores} /></div>
           </div>
         </Frame>
         {#if can.admin}
