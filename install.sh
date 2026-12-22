@@ -272,7 +272,7 @@ EOF
     # Copy the database again with hosty stopped, so nothing is missing from the
     # restore point. The sockets stay open: visitors wait instead of failing.
     systemctl stop hosty.service
-    "$src" snapshot "$HOSTY_RESTORE_POINT/hosty.db"
+    /usr/local/bin/hosty snapshot "$HOSTY_RESTORE_POINT/hosty.db"
   fi
   install -d /usr/local/lib/hosty
   install -m 755 "$WORK"/packaging/lib/* /usr/local/lib/hosty/

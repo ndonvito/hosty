@@ -99,6 +99,8 @@ pub async fn start(cfg: &Config, db: &crate::db::Db, file: Option<&Path>) -> Res
     ensure!(deploying == 0, "a deployment is running. Try again when it is finished.");
     let backing_up: i64 = db.read(|c| Ok(c.query_row("SELECT count(*) FROM backups WHERE status='running'", [], |r| r.get(0))?)).await?;
     ensure!(backing_up == 0, "a backup is running. Try again when it is finished.");
+    let free = crate::monitor::server(&cfg.data_dir).disk.map(|(used, all)| all.saturating_sub(used));
+    ensure!(free.is_none_or(|f| f > 500_000_000), "less than 500 MB of the disk is free. Make some room first, for example under Server settings.");
     let (dir, version) = if let Some(f) = file {
         unpack(cfg, f).await?
     } else {
@@ -252,9 +254,17 @@ pub async fn settle(ctx: &Ctx) {
 }
 
 /// A consistent copy of the database, also while hosty is running, whatever
-/// version wrote it.
+/// version wrote it. A copy that is there already is replaced only by a good one.
 pub fn snapshot(cfg: &Config, to: &Path) -> Result<()> {
-    _ = std::fs::remove_file(to);
+    let new = to.with_extension("new");
+    _ = std::fs::remove_file(&new);
+    let made = copy_database(cfg, &new).and_then(|()| Ok(std::fs::rename(&new, to)?));
+    if made.is_err() {
+        _ = std::fs::remove_file(&new);
+    }
+    made
+}
+fn copy_database(cfg: &Config, to: &Path) -> Result<()> {
     let c = rusqlite::Connection::open_with_flags(
         cfg.db_path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -274,5 +284,20 @@ mod tests {
     fn versions() {
         assert!(newer("1.10.0", "1.9.9") && newer("v2.0.0", "1.0.0"));
         assert!(!newer("1.0.0", "1.0.0") && !newer("1.0", "0.9.0") && !newer("1.0.0-rc1", "0.1.0"));
+    }
+    #[test]
+    fn a_failed_copy_keeps_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("hosty-snapshot-{}", crate::crypto::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config { data_dir: dir.clone(), ..Config::load().unwrap() };
+        rusqlite::Connection::open(cfg.db_path()).unwrap().execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)").unwrap();
+        let copy = dir.join("copy.db");
+        snapshot(&cfg, &copy).unwrap();
+        let good = std::fs::read(&copy).unwrap();
+        std::fs::write(cfg.db_path(), "this is not a database, but long enough to look at").unwrap();
+        assert!(snapshot(&cfg, &copy).is_err());
+        assert_eq!(std::fs::read(&copy).unwrap(), good);
+        assert!(!dir.join("copy.new").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
