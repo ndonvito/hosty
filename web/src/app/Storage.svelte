@@ -19,7 +19,7 @@
     <button class="btn btn-main" onclick={() => attempt(async () => { await apply(); changed = false; })}>Restart now</button>
   </div>
 {/if}
-<Frame title="Volumes" flush>
+<Frame title="Volumes" main flush>
   {#snippet actions()}{#if can.deploy}<button class="btn" onclick={() => { path = ''; add.open(); }}>Add volume</button>{/if}{/snippet}
 {#if d.volumes.length}
   <ul class="rows">

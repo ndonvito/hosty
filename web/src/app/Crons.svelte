@@ -27,7 +27,7 @@
   const act = (f: () => Promise<unknown>, done?: string) => attempt(async () => { await f(); await load(); }, done);
 </script>
 
-<Frame title="Jobs" flush>
+<Frame title="Jobs" main flush>
   {#snippet actions()}{#if can.deploy}<button class="btn" onclick={() => edit()}>Add job</button>{/if}{/snippet}
   {#if jobs}
     <ul class="rows">

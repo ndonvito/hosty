@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Select from '../lib/Select.svelte';
   import { api, get, type Overview, type Project } from '../lib/api';
   import { engines } from '../lib/deployment';
   import Frame from '../lib/Frame.svelte';
@@ -29,18 +30,18 @@
 <Page title="New database" sub="Apps in the same project can reach it. Nobody else can." crumbs={[{ name: 'Dashboard', href: '/' }]}>
   <NewTabs {into} />
   <form class="flex max-w-3xl flex-col gap-6" onsubmit={async (e) => { e.preventDefault(); busy = true; await attempt(async () => go(`/databases/${(await api<{ id: string }>('POST', '/databases', { project_id: project, name: name || engines[engine], engine, version })).id}`)); busy = false; }}>
-    <Frame title="Type">
+    <Frame title="Type" main>
       <fieldset class="grid gap-3 sm:grid-cols-2"><legend class="sr-only">Type</legend>
         {#each all as e (e.id)}<label class="choice"><input type="radio" value={e.id} bind:group={engine} onchange={() => (version = e.versions[0])} /><span>{engines[e.id]}<span class="hint">{about[e.id]}</span></span></label>{/each}
       </fieldset>
     </Frame>
-    <Frame title="Database">
+    <Frame title="Database" main>
       <div class="grid gap-5 sm:grid-cols-2">
         <div class="field"><label for="name">Name</label><input class="input" id="name" maxlength="60" autocomplete="off" placeholder={engines[engine]} bind:value={name} /></div>
-        <div class="field"><label for="version">Version</label><select class="input" id="version" bind:value={version}>{#each versions as v (v)}<option>{v}</option>{/each}</select></div>
-        {#if projects.length > 1}<div class="field"><label for="project">Project</label><select class="input" id="project" bind:value={project}>{#each projects as p (p.id)}<option value={p.id}>{p.name}</option>{/each}</select></div>{/if}
+        <div class="field"><label for="version">Version</label><Select id="version" options={versions.map((v) => ({ value: v, label: v }))} bind:value={version} /></div>
+        {#if projects.length > 1}<div class="field"><label for="project">Project</label><Select id="project" options={projects.map((p) => ({ value: p.id, label: p.name }))} bind:value={project} /></div>{/if}
       </div>
+      <div class="mt-5"><button class="btn btn-main" disabled={busy || !all.length}>Create database</button></div>
     </Frame>
-    <div><button class="btn btn-main" disabled={busy || !all.length}>Create database</button></div>
   </form>
 </Page>

@@ -261,6 +261,7 @@ async fn reset_password(email: String) -> Result<()> {
                 "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email=?)",
                 [&e],
             )?;
+            c.execute("DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE email=?)", [&e])?;
             Ok(c.execute("UPDATE users SET password_hash=?,totp_secret=NULL WHERE email=?", [&hash, &e])?)
         })
         .await?;

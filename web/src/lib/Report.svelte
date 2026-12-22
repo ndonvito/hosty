@@ -48,7 +48,7 @@
 <div><Choice label="Period" options={[[1, 'Day'], [7, 'Week'], [30, 'Month'], [90, '3 months']]} bind:value={days} /></div>
 {#if r}
   <Stats {stats} />
-  <Frame title="Over time" sub={r.deploys.length ? 'Dotted lines are deployments.' : ''}>
+  <Frame title="Over time" main sub={r.deploys.length ? 'Dotted lines are deployments.' : ''}>
     {#snippet actions()}<Choice label="Show" options={[['visitors', 'Visitors'], ['views', 'Page views']]} bind:value={show} />{/snippet}
     <Chart label={show === 'visitors' ? 'Visitors' : 'Page views'} step={r.step} zero format={(x) => n(Math.round(x))} points={line.map((s) => [s.at, s[show]])}
       marks={r.deploys.map((x) => ({ at: x.at, text: x.message || reason(x) }))} />

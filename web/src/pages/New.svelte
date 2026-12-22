@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Combobox from '../lib/Combobox.svelte';
+  import Select from '../lib/Select.svelte';
   import Rocket from '@lucide/svelte/icons/rocket';
   import { api, get, type GitSource, type Overview, type Project, type Repo } from '../lib/api';
   import { parseEnv, repoName } from '../lib/format';
@@ -90,7 +92,7 @@
 <Page title="New app" sub="Choose the code and hosty does the rest." crumbs={[{ name: 'Dashboard', href: '/' }]}>
 <NewTabs {into} />
 <form onsubmit={submit} class="flex max-w-3xl flex-col gap-6">
-  <Frame title="Source">
+  <Frame title="Source" main>
   <div class="flex flex-col gap-5">
   <fieldset>
     <legend class="mb-2 font-medium">Where is the code?</legend>
@@ -126,26 +128,18 @@
       {#if tokens.length}
         <div class="field">
           <label for="token">Access</label>
-          <select class="input" id="token" bind:value={token} onchange={loadBranches}>
-            <option value="">Public repository</option>
-            {#each tokens as t (t.id)}<option value={t.id}>{t.name} ({t.host})</option>{/each}
-          </select>
+          <Select id="token" options={[{ value: '', label: 'Public repository' }, ...tokens.map((t) => ({ value: t.id, label: `${t.name} (${t.host})` }))]} bind:value={token} onchange={loadBranches} />
         </div>
       {/if}
     {:else}
       <div class="field">
         <label for="repo">Repository</label>
-        <select class="input" id="repo" required bind:value={url} onchange={loadBranches} disabled={!repos}>
-          <option value="">{repos ? 'Choose a repository' : 'Loading'}</option>
-          {#each repos ?? [] as r (r.url)}<option value={r.url}>{r.name}{r.private ? ' (private)' : ''}</option>{/each}
-        </select>
+        <Combobox id="repo" required disabled={!repos} placeholder={repos ? 'Choose a repository' : 'Loading'} options={(repos ?? []).map((r) => ({ value: r.url, label: r.private ? `${r.name} (private)` : r.name }))} bind:value={url} onchange={loadBranches} />
       </div>
     {/if}
     <div class="field">
       <label for="branch">Branch</label>
-      <select class="input" id="branch" required bind:value={branch} disabled={!branches.length} aria-describedby="branch-note">
-        {#each branches as b (b)}<option>{b}</option>{:else}<option value="">{loading ? 'Loading branches' : 'Choose a repository first'}</option>{/each}
-      </select>
+      <Combobox id="branch" required mono disabled={!branches.length} describedby="branch-note" placeholder={loading ? 'Loading branches' : 'Choose a repository first'} options={branches.map((b) => ({ value: b, label: b }))} bind:value={branch} />
       <p id="branch-note" class="hint {branchError ? 'text-bad' : ''}" role="status">{branchError || 'Every push to this branch deploys.'}</p>
     </div>
   {/if}
@@ -153,7 +147,7 @@
   </div>
   </Frame>
 
-  <Frame title="App">
+  <Frame title="App" main>
   <div class="flex flex-col gap-5">
   <div class="field">
     <label for="name">Name</label>
@@ -162,7 +156,7 @@
   {#if projects.length > 1}
     <div class="field">
       <label for="project">Project</label>
-      <select class="input" id="project" bind:value={project}>{#each projects as p (p.id)}<option value={p.id}>{p.name}</option>{/each}</select>
+      <Select id="project" options={projects.map((p) => ({ value: p.id, label: p.name }))} bind:value={project} />
     </div>
   {/if}
 
@@ -184,8 +178,8 @@
       </div>
     </div>
   </details>
+  <div><button class="btn btn-main" disabled={busy}><Rocket /> Deploy</button></div>
   </div>
   </Frame>
-  <div><button class="btn btn-main" disabled={busy}><Rocket /> Deploy</button></div>
 </form>
 </Page>

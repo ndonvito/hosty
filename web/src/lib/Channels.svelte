@@ -1,4 +1,6 @@
 <script lang="ts">
+  import MultiSelect from './MultiSelect.svelte';
+  import Select from './Select.svelte';
   import { api, get, type Channel, type Overview, type Project } from './api';
   import Dialog from './Dialog.svelte';
   import { count } from './format';
@@ -56,7 +58,7 @@
   const about = (c: Channel) => (c.projects ? projects.filter((p) => c.projects?.includes(p.id)).map((p) => p.name).join(', ') || 'No project' : 'All projects and the server');
 </script>
 
-<Frame title={project ? 'Notifications' : 'Channels'} sub={project ? 'Who hears about this project.' : ''} flush>
+<Frame title={project ? 'Notifications' : 'Channels'} sub={project ? 'Who hears about this project.' : ''} main={!project} flush>
   {#snippet actions()}<button class="btn" onclick={() => open()}>Add channel</button>{/snippet}
   <ul class="rows">
     {#each shown ?? [] as c (c.id)}
@@ -73,7 +75,7 @@
 </Frame>
 
 <Dialog bind:this={edit} title={chosen ? `Edit ${chosen.name}` : 'Add channel'} action={chosen ? 'Save' : 'Test and add'} onsubmit={save}>
-  {#if !chosen}<div class="field"><label for="ck">Service</label><select class="input" id="ck" bind:value={form.kind}>{#each Object.entries(kinds) as [v, name] (v)}<option value={v}>{name}</option>{/each}</select></div>{/if}
+  {#if !chosen}<div class="field"><label for="ck">Service</label><Select id="ck" options={Object.entries(kinds).map(([value, label]) => ({ value, label }))} bind:value={form.kind} /></div>{/if}
   <div class="field"><label for="cn">Name</label><input class="input" id="cn" required maxlength="60" placeholder={form.kind === 'discord' ? '#deployments' : 'My alerts'} bind:value={form.name} /></div>
   {#if chosen}<!-- The address stays as it is: it is a secret and is never shown again. -->
   {:else if form.kind === 'telegram'}
@@ -95,11 +97,9 @@
   <fieldset class="flex flex-col gap-2"><legend class="mb-1.5 font-medium">About</legend>
     <label class="flex items-center gap-2.5"><input type="radio" value={false} bind:group={limited} /> All projects and the server</label>
     <label class="flex items-center gap-2.5"><input type="radio" value={true} bind:group={limited} /> Only these projects</label>
-    {#if limited}<div class="ml-6.5 flex flex-col gap-2">{#each projects as p (p.id)}<label class="flex items-center gap-2.5"><input type="checkbox" value={p.id} bind:group={only} /> <span class="min-w-0 wrap-anywhere">{p.name}</span></label>{/each}</div>{/if}
+    {#if limited}<MultiSelect label="Projects" required placeholder="Choose projects" options={projects.map((p) => ({ value: p.id, label: p.name }))} bind:value={only} />{/if}
   </fieldset>
-  <fieldset class="flex flex-col gap-2"><legend class="mb-1.5 font-medium">Tell me when</legend>
-    {#each offered as [v, text] (v)}<label class="flex items-start gap-2.5"><input class="mt-0.5" type="checkbox" value={v} bind:group={on} /> {text}</label>{/each}
-  </fieldset>
+  <div class="field"><label for="ce">Tell me when</label><MultiSelect id="ce" required placeholder="Choose events" options={offered.map(([value, label]) => ({ value, label }))} bind:value={on} /></div>
 </Dialog>
 <Dialog bind:this={drop} bad title="Remove {chosen?.name}?" action="Remove channel" onsubmit={async () => { await api('DELETE', `/channels/${chosen?.id}`); await load(); }}>
   <p>Hosty forgets the address and stops writing to it.</p>

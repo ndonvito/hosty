@@ -62,7 +62,10 @@ pub async fn run(ctx: Arc<Ctx>) {
                 tracing::warn!("cannot tell what is new: {e:#}");
             }
             let ctx = ctx.clone();
-            tokio::spawn(async move { git::follow_all(&ctx).await });
+            tokio::spawn(async move {
+                look(&ctx).await;
+                git::follow_all(&ctx).await;
+            });
         }
         if at.div_euclid(86400) != last.div_euclid(86400)
             && let Err(e) = tidy(&ctx).await
@@ -290,10 +293,20 @@ async fn news(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Asks for a new version of hosty. It is only offered, never installed unasked.
+async fn look(ctx: &Ctx) {
+    if let Err(e) = upgrade::look(ctx).await {
+        tracing::info!("cannot look for a new version of hosty: {e:#}");
+    }
+}
+
 /// Once a day.
 async fn tidy(ctx: &Arc<Ctx>) -> Result<()> {
     let c = ctx.clone();
-    tokio::spawn(async move { git::follow_all(&c).await });
+    tokio::spawn(async move {
+        look(&c).await;
+        git::follow_all(&c).await;
+    });
     let logs = ctx
         .db
         .write(|c| {

@@ -8,14 +8,14 @@
   import { count } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
   import Page from '../lib/Page.svelte';
-  import { attempt, can, go, poll } from '../lib/state.svelte';
+  import { attempt, can, go, poll, shared } from '../lib/state.svelte';
   import Status from '../lib/Status.svelte';
   import Things from '../lib/Things.svelte';
 
   /** All projects, or the one with this id. */
   let { id }: { id: string } = $props();
   let data = $state<Overview>();
-  const load = () => attempt(async () => (data = await get<Overview>('/overview')));
+  const load = () => attempt(async () => (shared.overview = data = await get<Overview>('/overview')));
   $effect(() => poll(load, 4000));
   const all = $derived(
     (data?.projects ?? []).map((p) => {
@@ -55,14 +55,14 @@
       {#if can.admin}<button class="btn" onclick={() => edit(one.p)}>Rename</button>{/if}
       {#if can.create}<a class="btn" href="/new-database/{id}">New database</a><a class="btn btn-main" href="/new/{id}"><Plus /> New app</a>{/if}
     {/snippet}
-    <Frame title="Apps and databases" sub="They can reach each other by name." flush={!empty}>
+    <Frame title="Apps and databases" main sub="They can reach each other by name." flush={!empty}>
       {#if empty}<p class="text-dim">This project is empty.</p>{:else}<Things apps={one.apps} databases={one.databases} />{/if}
     </Frame>
     {#if can.admin}
       {#key one.p.name}<Channels project={id} />{/key}
       {#if all.length > 1}
         <Frame title="Delete project" sub={empty ? 'Nothing else is deleted, because it is empty.' : 'Delete its apps and databases first.'}>
-          <button class="btn btn-bad" disabled={!empty} onclick={() => { chosen = one.p; drop.open(); }}>Delete project</button>
+          {#snippet actions()}<button class="btn btn-bad" disabled={!empty} onclick={() => { chosen = one.p; drop.open(); }}>Delete project</button>{/snippet}
         </Frame>
       {/if}
     {/if}
@@ -71,7 +71,7 @@
   <Page title="Projects" sub="Apps and databases that belong together. They can reach each other, but not those of other projects.">
     {#snippet actions()}{#if can.admin}<button class="btn btn-main" onclick={() => edit()}><Plus /> New project</button>{/if}{/snippet}
     {#if data}
-      <Frame title="All projects" flush>
+      <Frame title="All projects" main flush>
         <ul class="rows">
           {#each all as x (x.p.id)}
             <li class="relative flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3.5 hover:bg-sunk/60">

@@ -62,7 +62,7 @@
 
 {#if note}<Frame title="First steps"><p class="max-w-prose">{note}</p></Frame>{/if}
 
-<Frame title="Configuration">
+<Frame title="Configuration" main>
   <dl class="grid gap-x-6 gap-y-5 sm:grid-cols-2 lg:grid-cols-3">
     {#each facts as [k, v] (k)}
       <div class="min-w-0"><dt class="caps">{k}</dt><dd class="mt-1 font-mono text-[0.8125rem] wrap-anywhere">{v}</dd></div>

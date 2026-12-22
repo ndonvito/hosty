@@ -49,6 +49,17 @@ pub async fn latest(cfg: &Config) -> Result<String> {
     Ok(v)
 }
 
+/// Looks for a new version and remembers it, so the panel can offer it.
+pub async fn look(ctx: &Ctx) -> Result<String> {
+    let v = latest(&ctx.cfg).await?;
+    ctx.db.set_setting("latest_version", v.clone()).await?;
+    Ok(v)
+}
+/// The version to offer, if a newer one was found.
+pub async fn offer(ctx: &Ctx) -> Result<Option<String>> {
+    Ok(ctx.db.setting("latest_version").await?.filter(|v| newer(v, VERSION)))
+}
+
 /// Downloads a release and compares it with its published checksum.
 async fn download(cfg: &Config, version: &str, to: &Path) -> Result<()> {
     use tokio::io::AsyncWriteExt;

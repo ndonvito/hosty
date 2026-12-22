@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Combobox from '../lib/Combobox.svelte';
+  import Select from '../lib/Select.svelte';
   import { untrack } from 'svelte';
   import { api, get, type Detail, type GitSource } from '../lib/api';
   import Copy from '../lib/Copy.svelte';
@@ -32,29 +34,29 @@
     }, part === 'source' || part === 'resources' ? 'Saved. This applies with the next deployment.' : 'Saved');
     busy = false;
   }
+  const methods = [['auto', 'Detect automatically'], ['dockerfile', 'Dockerfile'], ['railpack', 'Railpack'], ['static', 'Static site'], ['compose', 'Docker Compose']].map(([value, label]) => ({ value, label }));
+  const strategies = [['auto', 'Choose automatically'], ['rolling', 'Keep the old one until the new one answers'], ['recreate', 'Stop the old one first']].map(([value, label]) => ({ value, label }));
   let remove: Dialog;
   let data = $state(false);
   let confirm = $state('');
 </script>
 
-<form onsubmit={save} class="flex flex-col gap-6">
+<!-- A tab with one section has Save in its header; with several it is in the last one. -->
+{#snippet submit()}<button class="btn btn-main" form="options" disabled={busy}>Save</button>{/snippet}
+
+<form id="options" onsubmit={save} class="flex flex-col gap-6">
   {#if part === 'source'}
-    <Frame title="Source">
+    <Frame title="Source" main save={!git && !compose ? submit : undefined}>
       <div class="grid gap-5 sm:grid-cols-2">
     {#if git}
       <div class="field sm:col-span-2"><label for="repo">Repository address</label><input class="input" id="repo" type="url" required bind:value={a.repo_url} /></div>
       <div class="field">
         <label for="source">Access</label>
-        <select class="input" id="source" bind:value={a.source_id}>
-          <option value={null}>Public repository</option>
-          {#each sources as s (s.id)}<option value={s.id}>{s.name} ({s.host})</option>{/each}
-        </select>
+        <Select id="source" options={[{ value: null, label: 'Public repository' }, ...sources.map((s) => ({ value: s.id, label: `${s.name} (${s.host})` }))]} bind:value={a.source_id} />
       </div>
       <div class="field">
         <label for="branch">Branch</label>
-        <select class="input" id="branch" required bind:value={a.branch}>
-          {#each branches.includes(a.branch) ? branches : [a.branch, ...branches] as b (b)}<option>{b}</option>{/each}
-        </select>
+        <Combobox id="branch" required mono options={(branches.includes(a.branch) ? branches : [a.branch, ...branches]).map((b) => ({ value: b, label: b }))} bind:value={a.branch} />
       </div>
       <label class="flex items-center gap-2.5 sm:col-span-2"><input type="checkbox" bind:checked={a.auto_deploy} /> Deploy on every push to this branch</label>
       {#if a.auto_deploy && !viaApp && hook}
@@ -81,15 +83,11 @@
       </div>
     </Frame>
     {#if git}
-      <Frame title="Build">
+      <Frame title="Build" save={compose ? undefined : submit}>
         <div class="grid gap-5 sm:grid-cols-2">
       <div class="field">
         <label for="type">Method</label>
-        <select class="input" id="type" bind:value={a.build_type}>
-          <option value="auto">Detect automatically</option><option value="dockerfile">Dockerfile</option>
-          <option value="railpack">Railpack</option><option value="static">Static site</option>
-          {#if can.admin || a.build_type === 'compose'}<option value="compose">Docker Compose</option>{/if}
-        </select>
+        <Select id="type" options={methods.filter((m) => m.value !== 'compose' || can.admin || a.build_type === 'compose')} bind:value={a.build_type} />
       </div>
       <div class="field"><label for="root">Folder in the repository</label><input class="input font-mono" id="root" placeholder="Top of the repository" bind:value={a.root_dir} /></div>
       {#if a.build_type === 'dockerfile' || a.build_type === 'auto'}
@@ -105,7 +103,7 @@
       </Frame>
     {/if}
     {#if compose}
-      <Frame title="Website" sub="Which service answers visitors.">
+      <Frame title="Website" sub="Which service answers visitors." save={submit}>
         <div class="grid gap-5 sm:grid-cols-2">
           <div class="field"><label for="svc">Service</label><input class="input font-mono" id="svc" placeholder="Detected" autocapitalize="none" spellcheck="false" bind:value={a.service} /></div>
           <div class="field"><label for="cport">Port</label><input class="input" id="cport" type="number" min="1" max="65535" placeholder="Detected" bind:value={a.port} /></div>
@@ -113,7 +111,7 @@
       </Frame>
     {/if}
   {:else if part === 'resources'}
-    <Frame title="Run">
+    <Frame title="Run" main actions={submit}>
       <div class="flex flex-col gap-5">
     {#if !compose}<div class="field"><label for="sc">Start command</label><input class="input font-mono" id="sc" placeholder="Detected" bind:value={a.start_cmd} /></div>
     <div class="grid gap-5 sm:grid-cols-3">
@@ -128,16 +126,12 @@
     <p class="hint -mt-2">Without a path, the app counts as ready when it accepts connections.</p>
     {#if !compose}<div class="field">
       <label for="st">When a new version starts</label>
-      <select class="input" id="st" bind:value={a.strategy}>
-        <option value="auto">Choose automatically</option>
-        <option value="rolling">Keep the old one until the new one answers</option>
-        <option value="recreate">Stop the old one first</option>
-      </select>
+      <Select id="st" options={strategies} bind:value={a.strategy} />
     </div>{/if}
       </div>
     </Frame>
   {:else if part === 'protection'}
-    <Frame title="Level">
+    <Frame title="Level" main actions={submit}>
     <fieldset class="grid gap-3 md:grid-cols-3">
       <legend class="sr-only">Level</legend>
       <label class="choice"><input type="radio" value="standard" bind:group={a.shield} /><span>Standard<span class="hint">Slows floods and form spam, bans scanners.</span></span></label>
@@ -146,16 +140,15 @@
     </fieldset>
     </Frame>
   {:else}
-    <Frame title="Name" sub="How this app is labelled in the dashboard. Its address does not change.">
+    <Frame title="Name" main sub="How this app is labelled in the dashboard. Its address does not change." actions={submit}>
       <div class="field sm:max-w-md"><label for="name">Name</label><input class="input" id="name" required maxlength="60" bind:value={a.name} /></div>
     </Frame>
   {/if}
-  <div><button class="btn btn-main" disabled={busy}>Save</button></div>
 </form>
 
 {#if part === 'advanced' && can.admin}
   <Frame title="Delete app" sub="Removes the app, its domains and its deployment history.">
-    <button class="btn btn-bad" onclick={() => { data = false; confirm = ''; remove.open(); }}>Delete app</button>
+    {#snippet actions()}<button class="btn btn-bad" onclick={() => { data = false; confirm = ''; remove.open(); }}>Delete app</button>{/snippet}
   </Frame>
 {/if}
 <Dialog bind:this={remove} bad title="Delete {d.app.name}?" action="Delete app"

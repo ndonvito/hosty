@@ -28,12 +28,21 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 - Limits against floods, form spam and scanners. fail2ban for SSH and the panel.
 - Team members as admin, deployer or viewer, for the whole server or some projects.
 
+**AI assistants**
+- A built-in [MCP](https://modelcontextprotocol.io) server at `/mcp`: assistants such as Claude can read apps, logs and analytics, deploy, and change settings.
+
 **Small**
 - After an hour idle with 10 small apps, hosty used 27 MB of memory, and hosty, Docker and fail2ban together about 240 MB. Ubuntu itself and your apps come on top; that test server showed 575 to 600 MB in use. Databases, when idle: Redis about 7 MB, PostgreSQL 30 to 50, MariaDB 120, MongoDB 170, MySQL 270.
 
 ## Install
 
-Ubuntu 22.04+ or Debian 12+, x86-64 or arm64, on a server where ports 80, 443 and 8443 are free. Until the first release, build it yourself:
+Ubuntu 22.04+ or Debian 12+, x86-64 or arm64, on a server where ports 80, 443 and 8443 are free.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/NDonvito/hosty/main/install.sh | sudo bash
+```
+
+To install a build of your own:
 
 ```sh
 packaging/release.sh x86_64
@@ -54,9 +63,21 @@ The installer adds swap, Docker and the services, and offers to secure the serve
 
 `uninstall.sh` removes hosty and keeps your data. With `--delete-everything` it deletes that too.
 
+## AI assistants (MCP)
+
+Under Account, create a token and add the server to your assistant. For Claude Code:
+
+```sh
+claude mcp add --transport http hosty https://panel.example.com/mcp --header "Authorization: Bearer hosty_..."
+```
+
+The panel needs a domain: assistants refuse the self-signed certificate of `https://IP:8443`. A token acts as its owner, with the same role and projects; a read-only one acts as a viewer. Deleting apps or data, secrets, people, upgrades and the server itself are not offered. Changing your password removes your tokens.
+
 ## Upgrades and restore points
 
-Upgrade from the panel under Upgrades, with `sudo hosty upgrade`, or by running the installer again. Every upgrade:
+Hosty looks for a new release on GitHub once a day and offers it to admins in the panel. One click installs it, and so does `sudo hosty upgrade`. `sudo hosty upgrade file.tar.gz` installs a release you copied to the server.
+
+Every upgrade:
 
 1. saves a restore point: program, settings, key, services and a checked copy of the database
 2. installs the new version, while systemd holds new connections
@@ -82,6 +103,7 @@ A restore point holds hosty, not your apps' data. Apps, databases and volumes ke
 
 What to know before you trust it with something important:
 
+- An access token is as powerful as your account, apart from what MCP does not offer. Logs and analytics hold text written by strangers, which may try to steer an assistant; use a read-only token unless it has to change things.
 - hosty runs as root, because controlling Docker is the same as being root. An admin of the panel owns the server.
 - A deployer can run code in containers and make the server fetch any Git address. Only admins can use Compose files, or run commands in Compose apps, because those can reach the server's own files.
 - Previews run with the app's variables, so only branches of your own repository get one, never forks.
@@ -109,4 +131,13 @@ These work against stand-ins or are only covered by automated tests: following a
 cd web && npm install && npm run build && cd ..
 cargo test
 cargo test demo -- --ignored --nocapture   # the dashboard with fake containers, no Docker needed
+cd web && npm run check && bun test src/lib
 ```
+
+To publish a release, raise `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, commit, and push a tag with the same number. GitHub Actions tests, builds and publishes it, and servers can upgrade to it:
+
+```sh
+git tag v1.2.3 && git push origin main v1.2.3
+```
+
+A new API endpoint has to be offered to assistants in `src/api/mcp.rs` or listed there as left out; `cargo test` fails until it is.

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import MultiSelect from '../lib/MultiSelect.svelte';
   import { api, get, type Overview, type Project, type Role } from '../lib/api';
   import Copy from '../lib/Copy.svelte';
   import Dialog from '../lib/Dialog.svelte';
@@ -57,7 +58,7 @@
     </div>
   {/if}
   {#if team}
-    <Frame title="People" flush>
+    <Frame title="People" main flush>
       <ul class="rows">
         {#each team.users as m (m.id)}
           <li class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
@@ -91,7 +92,7 @@
     <fieldset class="flex flex-col gap-2"><legend class="mb-1.5 font-medium">Projects</legend>
       <label class="flex items-center gap-2.5"><input type="radio" value={false} bind:group={limited} /> All projects</label>
       <label class="flex items-center gap-2.5"><input type="radio" value={true} bind:group={limited} /> Only these</label>
-      {#if limited}<div class="ml-6.5 flex flex-col gap-2">{#each projects as p (p.id)}<label class="flex items-center gap-2.5"><input type="checkbox" value={p.id} bind:group={only} /> {p.name}</label>{/each}</div>{/if}
+      {#if limited}<MultiSelect label="Projects" required placeholder="Choose projects" options={projects.map((p) => ({ value: p.id, label: p.name }))} bind:value={only} />{/if}
     </fieldset>
   {/if}
 </Dialog>

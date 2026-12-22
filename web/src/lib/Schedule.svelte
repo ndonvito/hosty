@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Select from './Select.svelte';
   /** A schedule in cron form, for people who do not know cron. */
   let { value = $bindable() }: { value: string } = $props();
   const id = $props.id();
@@ -9,10 +10,8 @@
 
 <div class="field">
   <label for="{id}-s">When</label>
-  <select class="input" id="{id}-s" value={custom ? '' : value} onchange={(e) => { own = !e.currentTarget.value; if (!own) value = e.currentTarget.value; }}>
-    {#each usual as [v, name] (v)}<option value={v}>{name}</option>{/each}
-    <option value="">Something else</option>
-  </select>
+  <Select id="{id}-s" options={[...usual.map(([value, label]) => ({ value, label })), { value: '', label: 'Something else' }]}
+    bind:value={() => (custom ? '' : value), (v) => { own = !v; if (v) value = v; }} />
   {#if custom}
     <input class="input font-mono" aria-label="Cron schedule" required placeholder="*/15 * * * *" spellcheck="false" autocomplete="off" bind:value />
     <p class="hint">Minute, hour, day, month and weekday, as in cron. For example */15 * * * * runs every 15 minutes.</p>

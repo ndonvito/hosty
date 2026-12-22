@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Select from './Select.svelte';
   import { api, get, type Backup, type Backups, type Plan } from './api';
   import Dialog from './Dialog.svelte';
   import { ago, every, size } from './format';
@@ -7,8 +8,8 @@
   import { attempt, can, poll, say } from './state.svelte';
   import Status from './Status.svelte';
 
-  let { kind, target = '', title = 'Backups', warning = 'What is there now is backed up first, then replaced.' }: {
-    kind: Backup['kind']; target?: string; title?: string; warning?: string;
+  let { kind, target = '', main = false, title = 'Backups', warning = 'What is there now is backed up first, then replaced.' }: {
+    kind: Backup['kind']; target?: string; main?: boolean; title?: string; warning?: string;
   } = $props();
   let d = $state<Backups>();
   const query = $derived(`kind=${kind}&target=${encodeURIComponent(target)}`);
@@ -41,15 +42,12 @@
 {#snippet places()}
   <div class="field">
     <label for="place-{kind}-{target}">Where</label>
-    <select class="input" id="place-{kind}-{target}" bind:value={place}>
-      <option value="">This server</option>
-      {#each d?.places ?? [] as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
-    </select>
+    <Select id="place-{kind}-{target}" options={[{ value: '', label: 'This server' }, ...(d?.places ?? []).map((p) => ({ value: p.id, label: p.name }))]} bind:value={place} />
     {#if !place}<p class="hint">A backup on the same server does not help when the server is lost. {#if can.admin}<a class="link" href="/backups">Add S3 storage</a>{/if}</p>{/if}
   </div>
 {/snippet}
 
-<Frame {title} flush>
+<Frame {title} {main} flush>
   {#snippet actions()}
     {#if can.admin}<button class="btn" onclick={() => { place = d?.plans[0]?.place ?? d?.places[0]?.id ?? ''; plan.open(); }}>Schedule</button>{/if}
     {#if can.deploy}<button class="btn" disabled={busy} onclick={() => { place = d?.places[0]?.id ?? ''; now.open(); }}>Back up now</button>{/if}

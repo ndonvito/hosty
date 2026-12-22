@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+  import Frame from './Frame.svelte';
   import '@xterm/xterm/css/xterm.css';
   import type { Terminal } from '@xterm/xterm';
 
-  let { path }: { path: string } = $props();
+  /** `path` is empty while there is nothing to open a shell in; `waiting` says why. */
+  let { path, waiting = '' }: { path: string; waiting?: string } = $props();
   let box: HTMLDivElement;
   let open = $state(false);
   let ended = $state(false);
@@ -16,6 +19,8 @@
     stop = () => (gone = true);
     // Only loaded when someone opens a terminal.
     const [{ Terminal }, { FitAddon }] = await Promise.all([import('@xterm/xterm'), import('@xterm/addon-fit')]);
+    // The screen appears with `open`.
+    await tick();
     if (gone) return;
     const css = getComputedStyle(document.documentElement);
     const t: Terminal = new Terminal({ fontFamily: css.getPropertyValue('--font-mono'), fontSize: 13, cursorBlink: true, theme: { background: '#16151a', foreground: '#ededf0' } });
@@ -38,13 +43,22 @@
     watch.observe(box);
     stop = () => { ws.onclose = null; ws.close(); watch.disconnect(); t.dispose(); };
   }
-  $effect(() => () => stop());
+  // Gone or replaced container: the old session is over.
+  $effect(() => {
+    void path;
+    return () => {
+      stop();
+      open = false;
+    };
+  });
 </script>
 
-{#if !open || ended}
-  <div class="flex flex-wrap items-center gap-3 p-4">
-    <button class="btn btn-main" onclick={start}>{open ? 'Open again' : 'Open terminal'}</button>
-    {#if !open}<p class="text-dim">Opens a shell inside the container. What you change there is lost with the next deployment, except in volumes.</p>{/if}
-  </div>
-{/if}
-<div bind:this={box} class={open ? 'h-[min(34rem,65vh)] overflow-hidden bg-[#16151a] p-4' : ''}></div>
+{#snippet screen()}
+  <div bind:this={box} class="h-[min(34rem,65vh)] overflow-hidden bg-[#16151a] p-4"></div>
+{/snippet}
+
+<Frame title="Shell" main flush sub={waiting || (open ? '' : 'Opens a shell inside the container. What you change there is lost with the next deployment, except in volumes.')} children={open ? screen : undefined}>
+  {#snippet actions()}
+    {#if path && (!open || ended)}<button class="btn btn-main" onclick={start}>{open ? 'Open again' : 'Open terminal'}</button>{/if}
+  {/snippet}
+</Frame>

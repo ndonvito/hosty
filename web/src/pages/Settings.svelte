@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Tokens from '../lib/Tokens.svelte';
   import { api, get, type Dns, type GitSource } from '../lib/api';
   import Dialog from '../lib/Dialog.svelte';
   import Frame from '../lib/Frame.svelte';
@@ -59,13 +60,27 @@
   const image = $derived(totp ? 'data:image/svg+xml;utf8,' + encodeURIComponent(totp.svg) : '');
 </script>
 
+{#snippet second()}
+  {#if shared.user?.totp}<button class="btn" onclick={() => { password = ''; off.open(); }}>Turn off</button>
+  {:else}<button class="btn" onclick={() => attempt(async () => (totp = await api('POST', '/account/totp')))}>Set up</button>{/if}
+{/snippet}
+{#snippet scan()}
+  <form class="flex max-w-md flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/account/totp', { sealed: totp?.sealed, code }); if (shared.user) shared.user.totp = true; totp = null; code = ''; }, 'Two-factor login is on'); }}>
+    <p>Scan this with your authenticator app, then enter the code it shows.</p>
+    <img src={image} alt="QR code for your authenticator app" class="w-52 rounded-md border border-line bg-white p-2" />
+    <p class="hint">Cannot scan? Enter this key: <span class="font-mono wrap-anywhere">{totp!.secret}</span></p>
+    <div class="field"><label for="code">Code</label><input class="input font-mono" id="code" required inputmode="numeric" autocomplete="one-time-code" pattern="\d{'{6}'}" maxlength="6" bind:value={code} /></div>
+    <div><button class="btn btn-main">Turn on</button></div>
+  </form>
+{/snippet}
+
 {#if tab === 'git'}
 <Page title="Git connections" sub="Give hosty access to private repositories.">
   {#snippet actions()}{#if can.admin}
     <button class="btn" onclick={() => { t = { name: '', host: 'gitlab.com', username: '', token: '' }; addToken.open(); }}>Add access token</button>
     <button class="btn btn-main" onclick={connectGithub}>Connect GitHub</button>
   {/if}{/snippet}
-  <Frame title="Connections" flush>
+  <Frame title="Connections" main flush>
   <ul class="rows">
     {#each sources as s (s.id)}
       <li class="flex items-center justify-between gap-3 px-4 py-3.5">
@@ -82,13 +97,13 @@
 {:else if tab === 'cloudflare'}
 <Page title="Cloudflare" sub="Hosty creates DNS records for you, and certificates also work behind Cloudflare's proxy.">
   {#if cf?.connected}
-    <Frame title="Domains" flush>
+    <Frame title="Domains" main flush>
       {#snippet actions()}<button class="btn" onclick={() => cfOff.open()}>Disconnect</button>{/snippet}
       <ul class="rows">{#each zones as z (z.id)}<li class="px-4 py-3 font-medium">{z.name}</li>{:else}<li class="px-4 py-3 text-dim">Loading</li>{/each}</ul>
     </Frame>
     <p class="hint">Add a domain to an app, and hosty offers to create its record. It never touches records it did not create.</p>
   {:else if cf}
-    <Frame title="Connect">
+    <Frame title="Connect" main>
       <form class="flex max-w-xl flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/cloudflare', { token: cfToken }); cfToken = ''; await loadCf(); }, 'Connected'); }}>
         <ol class="ml-5 list-decimal space-y-1.5">
           <li>Open <a class="link" href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer">API tokens</a> at Cloudflare and create a custom token.</li>
@@ -110,34 +125,20 @@
     </fieldset>
   </Frame>
   <Frame title="Password">
-  <form class="flex max-w-md flex-col gap-5" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('POST', '/account/password', { current, new: next }); current = next = ''; }, 'Password changed. Other devices were signed out.'); }}>
+  {#snippet actions()}<button class="btn btn-main" form="password">Change password</button>{/snippet}
+  <form id="password" class="flex max-w-md flex-col gap-5" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('POST', '/account/password', { current, new: next }); current = next = ''; }, 'Password changed. Other devices were signed out.'); }}>
     <input class="hidden" type="email" autocomplete="username" value={shared.user?.email} readonly />
     <div class="field"><label for="cur">Current password</label><input class="input" id="cur" type="password" required autocomplete="current-password" bind:value={current} /></div>
     <div class="field"><label for="new">New password</label><input class="input" id="new" type="password" required minlength="10" autocomplete="new-password" bind:value={next} /><p class="hint">At least 10 characters.</p></div>
-    <div><button class="btn btn-main">Change password</button></div>
   </form>
   </Frame>
-  <Frame title="Two-factor login">
-    {#if shared.user?.totp}
-      <p class="mb-4 text-dim">On. Signing in needs a code from your authenticator app.</p>
-      <button class="btn" onclick={() => { password = ''; off.open(); }}>Turn off</button>
-    {:else if totp}
-      <form class="flex max-w-md flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/account/totp', { sealed: totp?.sealed, code }); if (shared.user) shared.user.totp = true; totp = null; code = ''; }, 'Two-factor login is on'); }}>
-        <p>Scan this with your authenticator app, then enter the code it shows.</p>
-        <img src={image} alt="QR code for your authenticator app" class="w-52 rounded-md border border-line bg-white p-2" />
-        <p class="hint">Cannot scan? Enter this key: <span class="font-mono wrap-anywhere">{totp.secret}</span></p>
-        <div class="field"><label for="code">Code</label><input class="input font-mono" id="code" required inputmode="numeric" autocomplete="one-time-code" pattern="\d{'{6}'}" maxlength="6" bind:value={code} /></div>
-        <div><button class="btn btn-main">Turn on</button></div>
-      </form>
-    {:else}
-      <p class="mb-4 text-dim">Adds a code from your phone to the password.</p>
-      <button class="btn" onclick={() => attempt(async () => (totp = await api('POST', '/account/totp')))}>Set up</button>
-    {/if}
-  </Frame>
+  <Frame title="Two-factor login" sub={shared.user?.totp ? 'On. Signing in needs a code from your authenticator app.' : 'Adds a code from your phone to the password.'}
+    actions={totp && !shared.user?.totp ? undefined : second} children={totp && !shared.user?.totp ? scan : undefined} />
+  <Tokens />
 </Page>
 {:else if server}
 <Page title="Server settings">
-  <Frame title="Server" flush>
+  <Frame title="Server" main flush>
   <dl class="rows">
     {#each [['Address', server.public_ip], ['Docker', server.docker.Ok ?? ''], ['Hosty', shared.version]] as [k, v] (k)}
       <div class="grid grid-cols-[8rem_1fr] px-4 py-3"><dt class="text-dim">{k}</dt><dd>{#if k === 'Docker' && server.docker.Err}<span class="text-bad">{server.docker.Err}</span>{:else}{v}{/if}</dd></div>
@@ -147,7 +148,8 @@
   {#if can.admin}
     <Services />
     <Frame title="Panel address">
-    <form class="flex max-w-xl flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/server', { panel_domain: domain }); await loadServer(); }, 'Saved'); }}>
+    {#snippet actions()}<button class="btn btn-main" form="panel-address">Save</button>{/snippet}
+    <form id="panel-address" class="flex max-w-xl flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/server', { panel_domain: domain }); await loadServer(); }, 'Saved'); }}>
       <div class="field">
         <label for="pd">Domain</label>
         <input class="input" id="pd" placeholder="panel.example.com" autocapitalize="none" spellcheck="false" bind:value={domain} />
@@ -163,7 +165,6 @@
           </div>
         {/if}
       {/if}
-      <div><button class="btn btn-main">Save</button></div>
     </form>
     </Frame>
   {/if}

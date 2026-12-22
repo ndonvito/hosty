@@ -21,7 +21,7 @@
     });
 </script>
 
-<Frame title="History" flush>
+<Frame title="History" main flush>
   <ul class="rows">
     {#each d.deployments as x (x.id)}
       <li class="px-4 py-3.5">

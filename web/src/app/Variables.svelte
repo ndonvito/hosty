@@ -29,8 +29,12 @@
 </script>
 
 {#if text !== undefined}
-  <Frame title="Variables">
-    {#snippet actions()}<button class="btn" aria-pressed={show} onclick={() => (show = !show)}>{show ? 'Hide values' : 'Show values'}</button>{/snippet}
+  <Frame title="Variables" main>
+    {#snippet actions()}
+      <button class="btn" aria-pressed={show} onclick={() => (show = !show)}>{show ? 'Hide values' : 'Show values'}</button>
+      <button class="btn {canApply ? '' : 'btn-main'}" disabled={busy || text === saved} onclick={() => save(false)}>{canApply ? 'Save only' : 'Save'}</button>
+      {#if canApply}<button class="btn btn-main" disabled={busy || text === saved} onclick={() => save(true)}>Save and restart</button>{/if}
+    {/snippet}
     <div class="flex flex-col gap-3">
       <label for="env" class="font-medium">One per line</label>
     {#if show}
@@ -41,10 +45,6 @@
       </div>
     {/if}
     <p class="hint">{count} {count === 1 ? 'variable' : 'variables'}. Hosty also sets PORT unless you do. Values used while building, such as VITE_ ones, need a full deployment.</p>
-    <div class="flex flex-wrap gap-2">
-      {#if canApply}<button class="btn btn-main" disabled={busy || text === saved} onclick={() => save(true)}>Save and restart</button>{/if}
-      <button class="btn" disabled={busy || text === saved} onclick={() => save(false)}>Save only</button>
-    </div>
     </div>
   </Frame>
 {/if}

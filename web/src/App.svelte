@@ -31,6 +31,7 @@
       setup = s.setup_needed;
       shared.user = s.user;
       shared.version = s.version;
+      shared.upgrade = s.upgrade;
       ready = true;
       failed = '';
     } catch (e) {
@@ -39,6 +40,13 @@
   }
   load();
   whenSignedOut(() => (shared.user = null));
+
+  // Going somewhere refreshes the projects in the sidebar. Pages report failures themselves.
+  $effect(() => {
+    void shared.path;
+    if (shared.user) get<Overview>('/overview').then((o) => (shared.overview = o), () => {});
+    else shared.overview = null;
+  });
 
   const parts = $derived(shared.path.split('/').filter(Boolean));
   let sheet: HTMLDialogElement | undefined = $state();
@@ -49,12 +57,12 @@
 
   let finder: HTMLDialogElement | undefined = $state();
   let query = $state('');
-  let all = $state<Overview>();
+  const all = $derived(shared.overview);
   async function find() {
     query = '';
     sheet?.close();
     finder?.showModal();
-    await attempt(async () => (all = await get<Overview>('/overview')));
+    await attempt(async () => (shared.overview = await get<Overview>('/overview')));
   }
   const places = $derived(
     [

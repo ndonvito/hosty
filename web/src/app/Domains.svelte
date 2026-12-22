@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Select from '../lib/Select.svelte';
   import { api, get, type Detail, type Dns, type Domain } from '../lib/api';
   import Copy from '../lib/Copy.svelte';
   import Dialog from '../lib/Dialog.svelte';
@@ -65,7 +66,7 @@
   const label = (h: string) => (h.split('.').length > 2 ? h.split('.').slice(0, -2).join('.') : '@');
 </script>
 
-<Frame title="Addresses" flush>
+<Frame title="Addresses" main flush>
   {#snippet actions()}{#if can.deploy}<button class="btn" onclick={() => { chosen = undefined; host = to = ''; record = true; proxied = false; add.open(); }}>Add domain</button>{/if}{/snippet}
 <ul class="rows">
   {#each d.domains as x (x.id)}
@@ -145,10 +146,7 @@
   {#if d.domains.some((x) => x.https && !x.redirect_to)}
     <div class="field">
       <label for="to">Visitors</label>
-      <select class="input" id="to" bind:value={to}>
-        <option value="">See the app</option>
-        {#each d.domains.filter((x) => x.https && !x.redirect_to) as x (x.id)}<option value={x.host}>Are sent to {x.host}</option>{/each}
-      </select>
+      <Select id="to" options={[{ value: '', label: 'See the app' }, ...d.domains.filter((x) => x.https && !x.redirect_to).map((x) => ({ value: x.host, label: `Are sent to ${x.host}` }))]} bind:value={to} />
     </div>
   {/if}
 </Dialog>

@@ -5,6 +5,7 @@
   import Box from '@lucide/svelte/icons/box';
   import Bell from '@lucide/svelte/icons/bell';
   import ChartLine from '@lucide/svelte/icons/chart-line';
+  import CircleArrowUp from '@lucide/svelte/icons/circle-arrow-up';
   import Clock from '@lucide/svelte/icons/clock';
   import Cloud from '@lucide/svelte/icons/cloud';
   import Cpu from '@lucide/svelte/icons/cpu';
@@ -33,7 +34,8 @@
   import Variable from '@lucide/svelte/icons/variable';
   import type { Component } from 'svelte';
   import { api } from './api';
-  import { attempt, can, setNarrow, shared } from './state.svelte';
+  import Picker from './Picker.svelte';
+  import { attempt, can, go, setNarrow, shared } from './state.svelte';
 
   /** `fold`: offer to show only the icons, which is what `narrow` does. */
   let { find, narrow = false, fold = false }: { find: () => void; narrow?: boolean; fold?: boolean } = $props();
@@ -86,6 +88,17 @@
   });
   const active = (href: string) => shared.path === href || (href === '/projects' && parts[0] === 'projects') || (href === '/' && ['new', 'templates', 'new-database'].includes(parts[0]));
 
+  const projects = $derived([{ value: '', label: 'All projects' }, ...(shared.overview?.projects ?? []).map((p) => ({ value: p.id, label: p.name }))]);
+  /** The project this page belongs to: empty for pages about all of them, undefined while unknown. */
+  const project = $derived.by(() => {
+    const [page, id] = parts;
+    if (!id) return '';
+    if (page === 'apps') return shared.overview?.apps.find((a) => a.id === id)?.project_id;
+    if (page === 'databases') return shared.overview?.databases.find((d) => d.id === id)?.project_id;
+    return ['projects', 'new', 'new-database', 'templates'].includes(page) ? id : '';
+  });
+  const projectName = $derived(projects.find((p) => p.value === project)?.label ?? 'Projects');
+
   /** The name of the icon under the pointer or with the focus. */
   let tip = $state<{ text: string; top: number } | null>(null);
   const names = (text: string) => {
@@ -101,11 +114,10 @@
 
 <svelte:window onkeydown={(e) => e.key === 'Escape' && (tip = null)} />
 <div class="flex h-full flex-col bg-side">
-  <div class="flex items-center gap-1 pt-3.5 pb-3 {narrow ? 'flex-col px-2' : 'pr-2 pl-3.5'}">
-    <a href="/" class="flex min-w-0 items-center gap-2.5 rounded-lg {narrow ? 'pb-1.5' : 'flex-1'}" aria-label={narrow ? 'hosty' : undefined}>
-      <img src="/icon.svg" alt="" class="size-7" />
-      {#if !narrow}<span class="font-semibold">hosty</span><span class="font-mono text-[0.6875rem] text-dim">v{shared.version}</span>{/if}
-    </a>
+  <div class="flex items-center gap-1 pt-3.5 pb-3 {narrow ? 'flex-col px-2' : 'px-2'}">
+    <div class="min-w-0 {narrow ? '' : 'flex-1'}">
+      <Picker search label="Project" placeholder="Projects" icon={FolderKanban} compact={narrow} extra={names(projectName)} options={projects} chosen={project === undefined ? [] : [project]} onpick={(id) => go(id ? `/projects/${id}` : '/projects')} />
+    </div>
     {#if fold}
       {const label = $derived(narrow ? 'Expand sidebar' : 'Collapse sidebar')}
       {const n = $derived(names(label))}
@@ -151,6 +163,14 @@
       </div>
     {/each}
   </nav>
+  {#if shared.upgrade && can.admin}
+    <div class="px-2 pb-3">
+      <a href="/settings/upgrades" aria-label={narrow ? `Upgrade hosty to ${shared.upgrade}` : undefined} {...names(`Upgrade hosty to ${shared.upgrade}`)}
+        class="flex min-h-8.5 items-center gap-2.5 rounded-lg border border-main/30 bg-main/12 text-main-text hover:bg-main/20 pointer-coarse:min-h-10 [&>svg]:size-4 [&>svg]:flex-none {narrow ? 'justify-center' : 'px-2.5'}">
+        <CircleArrowUp />{#if !narrow}<span class="truncate font-medium">Upgrade to {shared.upgrade}</span>{/if}
+      </a>
+    </div>
+  {/if}
   <div class="flex items-center gap-2.5 border-t border-line py-3 {narrow ? 'justify-center' : 'px-3.5'}">
     {#if !narrow}
       <span class="flex size-7 flex-none items-center justify-center rounded-lg bg-main/15 text-xs font-semibold text-main-text uppercase" aria-hidden="true">{shared.user?.email.slice(0, 2)}</span>

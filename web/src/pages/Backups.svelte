@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Select from '../lib/Select.svelte';
   import { api, get, type Backup, type Backups as All, type Database, type Overview } from '../lib/api';
   import Backups from '../lib/Backups.svelte';
   import Copy from '../lib/Copy.svelte';
@@ -40,8 +41,14 @@
   const fits = $derived(databases.filter((d) => d.engine === chosen?.engine));
 </script>
 
+{#snippet reveal()}<button class="btn" onclick={() => { password = ''; ask.open(); }}>Show the key</button>{/snippet}
+{#snippet shown()}
+  <p class="flex flex-wrap items-center gap-3"><span class="font-mono text-[0.8125rem] wrap-anywhere">{key!.key}</span><Copy value={key!.key} /></p>
+  <p class="hint mt-3">To restore hosty on a new server: install it, write this key to {key!.file}, then run <span class="font-mono">sudo hosty restore-backup FILE</span></p>
+{/snippet}
+
 <Page title="Backups" sub="Databases and volumes have their own backup page. Here you find all of them, and hosty itself.">
-  <Frame title="Storage" sub="Any S3-compatible service: AWS, Cloudflare R2, Backblaze B2, Hetzner, MinIO." flush>
+  <Frame title="Storage" sub="Any S3-compatible service: AWS, Cloudflare R2, Backblaze B2, Hetzner, MinIO." main flush>
     {#snippet actions()}<button class="btn" onclick={() => { form = { ...empty }; add.open(); }}>Add storage</button>{/snippet}
     <ul class="rows">
       {#each places as p (p.id)}
@@ -54,15 +61,7 @@
   </Frame>
 
   <Backups kind="server" title="hosty itself" />
-  <Frame title="Encryption key" sub="These backups hold your settings, apps and passwords, encrypted. Without the key they are useless.">
-    {#if key}
-      <p class="flex flex-wrap items-center gap-3"><span class="font-mono text-[0.8125rem] wrap-anywhere">{key.key}</span><Copy value={key.key} /></p>
-      <p class="hint mt-3">To restore hosty on a new server: install it, write this key to {key.file}, then run <span class="font-mono">sudo hosty restore-backup FILE</span></p>
-    {:else}
-      <p class="mb-4 text-dim">Keep a copy of the key outside this server, for example in your password manager.</p>
-      <button class="btn" onclick={() => { password = ''; ask.open(); }}>Show the key</button>
-    {/if}
-  </Frame>
+  <Frame title="Encryption key" sub="These backups hold your settings, apps and passwords, encrypted. Without the key they are useless, so keep a copy outside this server." actions={key ? undefined : reveal} children={key ? shown : undefined} />
 
   {#if all}
     <Frame title="Schedules" flush>
@@ -115,6 +114,6 @@
   <div class="field"><label for="mp">Your password</label><input class="input" id="mp" type="password" required autocomplete="current-password" bind:value={password} /></div>
 </Dialog>
 <Dialog bind:this={into} bad title="Restore {chosen?.name}?" action="Restore" onsubmit={async () => { if (!target) throw new Error('Create a database of the same type first.'); await api('POST', `/backups/${chosen?.id}/restore`, { into: target }); }}>
-  <div class="field"><label for="ri">Into</label><select class="input" id="ri" bind:value={target}>{#each fits as x (x.id)}<option value={x.id}>{x.name}</option>{:else}<option value="">No database of this type</option>{/each}</select></div>
+  <div class="field"><label for="ri">Into</label><Select id="ri" required placeholder="No database of this type" options={fits.map((x) => ({ value: x.id, label: x.name }))} bind:value={target} /></div>
   <p>What is in this database now is backed up first, then replaced.</p>
 </Dialog>

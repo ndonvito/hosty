@@ -70,10 +70,12 @@ async fn service_restart(State(ctx): Cx, Admin(u): Admin, Extension(v): Extensio
 // --- Upgrades ---
 
 async fn status(State(ctx): Cx, _: Admin) -> Out {
-    Ok(Json(upgrade::status(&ctx.cfg)))
+    let mut s = upgrade::status(&ctx.cfg);
+    s["offer"] = json!(upgrade::offer(&ctx).await?);
+    Ok(Json(s))
 }
 async fn latest(State(ctx): Cx, _: Admin) -> Out {
-    let v = upgrade::latest(&ctx.cfg).await?;
+    let v = upgrade::look(&ctx).await?;
     Ok(Json(json!({"latest": v, "newer": upgrade::newer(&v, upgrade::VERSION)})))
 }
 async fn start(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>) -> Out {

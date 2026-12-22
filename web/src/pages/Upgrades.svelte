@@ -9,7 +9,7 @@
 
   interface Last { state: string; message: string; from: string; to: string; at: number }
   interface Point { id: string; reason: string; version: string; at: number }
-  interface Info { version: string; last: Last | null; points: Point[] }
+  interface Info { version: string; last: Last | null; points: Point[]; offer: string | null }
   let s = $state<Info>();
   /** Hosty restarts during an upgrade, so failed requests are normal then. */
   let away = $state(false);
@@ -24,11 +24,13 @@
   }
   $effect(() => poll(load, 3000));
   const busy = $derived(s?.last?.state === 'running');
-  let found = $state<{ latest: string; newer: boolean }>();
+  let asked = $state<{ latest: string; newer: boolean }>();
+  /** Hosty looks once a day by itself. */
+  const found = $derived(asked ?? (s?.offer ? { latest: s.offer, newer: true } : undefined));
   let checking = $state(false);
   async function look() {
     checking = true;
-    await attempt(async () => (found = await get('/upgrade/latest')));
+    await attempt(async () => (asked = await get('/upgrade/latest')));
     checking = false;
   }
   let up: Dialog;
@@ -38,25 +40,19 @@
   const looks: Record<string, ['good' | 'warn' | 'bad' | 'dim', string]> = { done: ['good', 'Worked'], failed: ['bad', 'Failed'], running: ['warn', 'Running'], restored: ['warn', 'Went back'], broken: ['bad', 'Needs help'] };
 </script>
 
+{#snippet check()}
+  {#if found?.newer}<button class="btn btn-main" disabled={busy} onclick={() => up.open()}>Upgrade to {found.latest}</button>
+  {:else}<button class="btn" disabled={checking || busy} onclick={look}>{checking ? 'Checking' : 'Check for upgrades'}</button>{/if}
+{/snippet}
+{#snippet last()}
+  {const l = $derived(looks[s!.last!.state] ?? ['dim', s!.last!.state])}
+  <p class="flex flex-wrap items-center gap-3"><Status kind={l[0]} text={l[1]} /> <span class="text-[0.8125rem] text-dim">{ago(s!.last!.at)}</span></p>
+  <p class="mt-2 wrap-anywhere">{s!.last!.message}</p>
+  {#if away}<p class="hint mt-2">Hosty is restarting. This page continues by itself.</p>{/if}
+{/snippet}
+
 <Page title="Upgrades" sub="Your sites stay online while hosty is upgraded.">
-  <Frame title="Version" flush>
-    <div class="rows">
-    <div class="flex flex-wrap items-center justify-between gap-4 p-4">
-      <div><p class="text-lg font-semibold">hosty {s?.version ?? shared.version}</p>
-        <p class="text-dim" role="status">{found ? (found.newer ? `Version ${found.latest} is available.` : 'This is the newest version.') : 'Hosty never upgrades without asking.'}</p></div>
-      {#if found?.newer}<button class="btn btn-main" disabled={busy} onclick={() => up.open()}>Upgrade to {found.latest}</button>
-      {:else}<button class="btn" disabled={checking || busy} onclick={look}>{checking ? 'Checking' : 'Check for upgrades'}</button>{/if}
-    </div>
-    {#if s?.last}
-      {const l = $derived(looks[s.last.state] ?? ['dim', s.last.state])}
-      <div class="px-4 py-3.5">
-        <p class="flex flex-wrap items-center gap-3"><Status kind={l[0]} text={l[1]} /> <span class="text-[0.8125rem] text-dim">{ago(s.last.at)}</span></p>
-        <p class="mt-2 wrap-anywhere">{s.last.message}</p>
-        {#if away}<p class="hint mt-2">Hosty is restarting. This page continues by itself.</p>{/if}
-      </div>
-    {/if}
-    </div>
-  </Frame>
+  <Frame main title="hosty {s?.version ?? shared.version}" sub={found ? (found.newer ? `Version ${found.latest} is available.` : 'This is the newest version.') : 'Hosty looks for new versions once a day, and never upgrades without asking.'} actions={check} children={s?.last ? last : undefined} />
   <Frame title="Restore points" sub="Saved before every upgrade: the program, its database and its settings. The last few are kept." flush>
     {#snippet actions()}<button class="btn" disabled={saving || busy} onclick={async () => { saving = true; await attempt(async () => { await api('POST', '/upgrade/points'); await load(); }, 'Restore point saved'); saving = false; }}>Save one now</button>{/snippet}
     <ul class="rows">

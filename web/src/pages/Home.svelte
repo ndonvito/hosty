@@ -12,12 +12,12 @@
   import { count, size, span } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
   import Page from '../lib/Page.svelte';
-  import { attempt, can, poll } from '../lib/state.svelte';
+  import { attempt, can, poll, shared } from '../lib/state.svelte';
   import Things from '../lib/Things.svelte';
   import Stats, { type Stat } from '../lib/Stats.svelte';
 
   let data = $state<Overview>();
-  const load = () => attempt(async () => (data = await get<Overview>('/overview')));
+  const load = () => attempt(async () => (shared.overview = data = await get<Overview>('/overview')));
   $effect(() => poll(load, 4000));
 
   /** Previews are shown with the app they belong to. */
@@ -74,7 +74,7 @@
   {#if can.whole}<Stats {stats} /><Consumers few={4} />{/if}
   {#if data}
     {#if data.apps.length === 0 && data.databases.length === 0}
-      <Frame title="Deploy your first app">
+      <Frame title="Deploy your first app" main>
         <p class="max-w-prose text-dim">Choose a Git repository and a branch. Hosty builds it, gives it an address and deploys again on every push.</p>
         {#if can.create}<div class="mt-4 flex flex-wrap gap-2"><a class="btn btn-main" href="/new"><Plus /> New app</a><a class="btn" href="/templates">Choose a ready-made app</a></div>{/if}
       </Frame>
@@ -83,7 +83,7 @@
       {const apps = $derived(top.filter((a) => a.project_id === p.id))}
       {const databases = $derived(data.databases.filter((d) => d.project_id === p.id))}
       {#if apps.length || databases.length || data.projects.length > 1}
-        <Frame title={p.name} flush={!!(apps.length || databases.length)} sub={[count(apps.length, 'app'), databases.length && count(databases.length, 'database')].filter(Boolean).join(' · ')}>
+        <Frame title={p.name} main flush={!!(apps.length || databases.length)} sub={[count(apps.length, 'app'), databases.length && count(databases.length, 'database')].filter(Boolean).join(' · ')}>
           {#snippet actions()}
             {#if can.admin && !apps.length && !databases.length && data!.projects.length > 1}
               <button class="btn-icon" aria-label="Delete {p.name}" title="Delete project" onclick={() => attempt(async () => { await api('DELETE', `/projects/${p.id}`); await load(); })}><Trash /></button>

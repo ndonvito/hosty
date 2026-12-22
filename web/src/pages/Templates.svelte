@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Select from '../lib/Select.svelte';
   import { api, get, type Overview, type Project } from '../lib/api';
   import { engines } from '../lib/deployment';
   import Dialog from '../lib/Dialog.svelte';
@@ -45,5 +46,5 @@
   {#if chosen?.note}<p class="note">{chosen.note}</p>{/if}
   {#if chosen?.database}<p class="text-dim">Comes with its own {engines[chosen.database]} database.</p>{/if}
   <div class="field"><label for="tn">Name</label><input class="input" id="tn" required maxlength="60" autocomplete="off" bind:value={name} /></div>
-  {#if projects.length > 1}<div class="field"><label for="tp">Project</label><select class="input" id="tp" bind:value={project}>{#each projects as p (p.id)}<option value={p.id}>{p.name}</option>{/each}</select></div>{/if}
+  {#if projects.length > 1}<div class="field"><label for="tp">Project</label><Select id="tp" options={projects.map((p) => ({ value: p.id, label: p.name }))} bind:value={project} /></div>{/if}
 </Dialog>

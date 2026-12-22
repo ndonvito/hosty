@@ -1,9 +1,14 @@
-import type { User } from './api';
+import { SvelteSet } from 'svelte/reactivity';
+import type { Overview, User } from './api';
 
 class Shared {
   path = $state(location.pathname);
   user = $state<User | null>(null);
   version = $state<string | null>(null);
+  /** A newer version of hosty, for admins. */
+  upgrade = $state<string | null>(null);
+  /** All projects with what is in them, as last seen. */
+  overview = $state.raw<Overview | null>(null);
   /** The app whose pages are open. */
   app = $state<{ name: string; project: string; compose?: boolean } | null>(null);
   /** Whether the menu is open on small screens. */
@@ -28,6 +33,14 @@ export const can = {
     return can.deploy && can.whole;
   },
 };
+
+/** Titles of the sections that are folded away, kept in this browser. */
+export const closed = new SvelteSet<string>(JSON.parse(localStorage.getItem('folded') ?? '[]'));
+export function setClosed(title: string, shut: boolean) {
+  if (shut) closed.add(title);
+  else closed.delete(title);
+  localStorage.setItem('folded', JSON.stringify([...closed]));
+}
 
 export function setNarrow(on: boolean) {
   shared.narrow = on;

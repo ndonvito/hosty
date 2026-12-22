@@ -86,7 +86,7 @@
       </div>
     {/snippet}
     {#if tab === 'logs'}
-      <Frame title="Output" flush={!!d.app.container_id}>
+      <Frame title="Output" main flush={!!d.app.container_id}>
         {#if d.app.container_id}
           {#key d.app.container_id}<Log path="/apps/{id}/logs" live />{/key}
         {:else}<p class="text-dim">Logs appear here after the first successful deployment.</p>{/if}
@@ -95,10 +95,8 @@
     {:else if tab === 'monitoring'}<History path="/apps/{id}/history" memory={d.app.mem_limit_mb ? d.app.mem_limit_mb * 1048576 : undefined} />
     {:else if tab === 'crons'}<Crons {id} />
     {:else if tab === 'terminal'}
-      <Frame title="Shell" flush={!!d.app.container_id && d.app.desired === 'running'}>
-        {#if d.app.container_id && d.app.desired === 'running'}{#key d.app.container_id}<Terminal path="/apps/{id}/terminal" />{/key}
-        {:else}<p class="text-dim">The app has to run first.</p>{/if}
-      </Frame>
+      {const up = $derived(!!d.app.container_id && d.app.desired === 'running')}
+      {#key d.app.container_id}<Terminal path={up ? `/apps/${id}/terminal` : ''} waiting={up ? '' : 'The app has to run first.'} />{/key}
     {:else if tab === 'variables'}<Variables {id} apply={() => act('apply')} canApply={!!d.app.live_deployment} />
     {:else if tab === 'domains'}<Domains {d} {load} />
     {:else if tab === 'storage'}<Storage {d} {load} apply={() => act('apply')} />

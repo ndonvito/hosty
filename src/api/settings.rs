@@ -57,8 +57,9 @@ async fn password(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Vis
     let (id, keep) = (u.id.clone(), crypto::sha256_hex(cookie(&headers).unwrap_or_default()));
     ctx.db
         .write(move |c| {
-            c.execute("UPDATE users SET password_hash=? WHERE id=?", params![hash, id])?;
+            c.execute("UPDATE users SET password_hash=? WHERE id=?", params![hash, &id])?;
             c.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", params![id, keep])?;
+            c.execute("DELETE FROM api_tokens WHERE user_id=?", [&id])?;
             Ok(())
         })
         .await?;

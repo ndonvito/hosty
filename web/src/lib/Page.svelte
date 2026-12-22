@@ -14,10 +14,11 @@
     actions?: Snippet;
     children: Snippet;
   } = $props();
+  let height = $state(0);
 </script>
 
 <svelte:head><title>{title} · hosty</title></svelte:head>
-<header class="top-0 z-10 flex min-h-14 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-page px-4 py-2 sm:sticky sm:px-6">
+<header bind:offsetHeight={height} class="top-0 z-10 flex min-h-14 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-page px-4 py-2 sm:sticky sm:px-6">
   <button class="btn-icon -ml-2 lg:hidden" aria-label="Open menu" onclick={() => (shared.menu = true)}><Menu /></button>
   <nav aria-label="Breadcrumb" class="min-w-0">
     <ol class="flex min-w-0 items-center gap-2">
@@ -29,7 +30,8 @@
   </nav>
   {@render bar?.()}
 </header>
-<main class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6">
+<!-- Headers of sections stick below the bar above. -->
+<main style:--top="{height}px" class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6">
   <div class="flex flex-wrap items-end justify-between gap-3">
     <div class="min-w-0">
       <h1 class="wrap-anywhere">{title}</h1>

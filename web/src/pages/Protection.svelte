@@ -47,7 +47,7 @@
     { label: 'Blocked', icon: Shield, value: s.blocked.toLocaleString(), note: 'requests since hosty started' },
     { label: 'Banned now', icon: Ban, value: String(s.bans.length), note: 'addresses, for a limited time' },
   ]} />
-  <Frame title="Banned addresses" flush>
+  <Frame title="Banned addresses" main flush>
     {#if s.bans.length}
       <ul class="rows max-h-96 overflow-auto">
         {#each s.bans as b (b.ip)}
@@ -61,7 +61,8 @@
   </Frame>
   {#if can.admin}
     <Frame title="Your rules">
-    <form onsubmit={save} class="grid gap-5 sm:grid-cols-2">
+    {#snippet actions()}<button class="btn btn-main" form="rules" disabled={busy}>Save</button>{/snippet}
+    <form id="rules" onsubmit={save} class="grid gap-5 sm:grid-cols-2">
       <div class="field">
         <label for="block">Always block</label>
         <textarea class="input py-2 font-mono text-sm" id="block" rows="3" placeholder="203.0.113.7" bind:value={block}></textarea>
@@ -73,7 +74,6 @@
         <p class="hint">For example your office, or a monitoring service.</p>
       </div>
       <label class="flex items-start gap-2.5 sm:col-span-2"><input class="mt-1" type="checkbox" bind:checked={bots} /><span>Block SEO crawlers and attack tools<span class="hint block">Google, Bing and other search engines are not affected.</span></span></label>
-      <div><button class="btn btn-main" disabled={busy}>Save</button></div>
     </form>
     </Frame>
   {/if}

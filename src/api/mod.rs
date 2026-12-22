@@ -1,6 +1,7 @@
 //! The control panel's HTTP interface.
 mod apps;
 mod data;
+mod mcp;
 mod server;
 mod settings;
 mod team;
@@ -73,10 +74,15 @@ pub fn project(u: &User, id: &str) -> Result<(), ApiError> {
     if u.may_see(id) { Ok(()) } else { Err(not_found()) }
 }
 
-async fn signed_in(headers: &HeaderMap, ctx: &Ctx, need: Role) -> Result<User, ApiError> {
+async fn signed_in(headers: &HeaderMap, agent: Option<&mcp::Agent>, ctx: &Ctx, need: Role) -> Result<User, ApiError> {
     let denied = || ApiError(StatusCode::UNAUTHORIZED, "please sign in".into());
-    let token = cookie(headers).ok_or_else(denied)?.to_owned();
-    let user = ctx.db.read(move |c| auth::session_user(c, &token)).await?.ok_or_else(denied)?;
+    let user = match agent {
+        Some(agent) => agent.0.clone(),
+        None => {
+            let token = cookie(headers).ok_or_else(denied)?.to_owned();
+            ctx.db.read(move |c| auth::session_user(c, &token)).await?.ok_or_else(denied)?
+        }
+    };
     if user.role < need {
         return Err(ApiError(StatusCode::FORBIDDEN, "your role does not allow this".into()));
     }
@@ -87,7 +93,7 @@ macro_rules! role_extractor {
         impl FromRequestParts<Arc<Ctx>> for $t {
             type Rejection = ApiError;
             async fn from_request_parts(p: &mut Parts, ctx: &Arc<Ctx>) -> Result<Self, ApiError> {
-                signed_in(&p.headers, ctx, Role::$t).await.map(Self)
+                signed_in(&p.headers, p.extensions.get(), ctx, Role::$t).await.map(Self)
             }
         }
     };
@@ -130,6 +136,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/logout", post(logout))
         .merge(apps::routes())
         .merge(data::routes())
+        .merge(mcp::routes())
         .merge(server::routes())
         .merge(settings::routes())
         .merge(team::routes())
@@ -147,10 +154,10 @@ async fn protect(req: Request, next: Next) -> Response {
     let safe = matches!(*req.method(), Method::GET | Method::HEAD);
     // Browsers only send a custom header to other sites after asking, and we
     // never give permission.
-    if !safe && !path.starts_with("/api/hooks/") && !req.headers().contains_key("x-hosty") {
+    if !safe && !path.starts_with("/api/hooks/") && path != "/mcp" && !req.headers().contains_key("x-hosty") {
         return ApiError(StatusCode::FORBIDDEN, "missing x-hosty header".into()).into_response();
     }
-    let api = path.starts_with("/api/");
+    let api = path.starts_with("/api/") || path == "/mcp";
     let mut r = if safe {
         next.run(req).await
     } else {
@@ -225,7 +232,9 @@ async fn state(State(ctx): Cx, headers: HeaderMap) -> Out {
     }
     // Strangers do not need to know which version runs here.
     let version = user.as_ref().map(|_| env!("CARGO_PKG_VERSION"));
-    Ok(Json(json!({"setup_needed": user_count(&ctx).await? == 0, "user": user, "version": version})))
+    // Only admins can upgrade.
+    let offer = if user.as_ref().is_some_and(|u| u.role == Role::Admin) { crate::upgrade::offer(&ctx).await? } else { None };
+    Ok(Json(json!({"setup_needed": user_count(&ctx).await? == 0, "user": user, "version": version, "upgrade": offer})))
 }
 
 pub fn check_password(p: &str) -> Result<()> {

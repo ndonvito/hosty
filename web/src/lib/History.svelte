@@ -19,7 +19,7 @@
   const percent = (n: number) => `${n.toFixed(n < 10 ? 1 : 0)} %`;
 </script>
 
-<Frame title="Use over time" sub={note}>
+<Frame title="Use over time" main sub={note}>
   {#snippet actions()}<Choice label="Period" options={[[1, 'Hour'], [24, 'Day'], [168, 'Week']]} bind:value={hours} />{/snippet}
   {#if rows}
     <div class="grid gap-x-8 gap-y-6 lg:grid-cols-2">

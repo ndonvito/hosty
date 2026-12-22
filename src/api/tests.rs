@@ -505,7 +505,7 @@ async fn input_is_checked() {
 /// Every route is either listed here or refuses people without access.
 const OPEN: &[&str] = &["/api/state", "/api/setup", "/api/login", "/api/logout", "/api/invite", "/api/invite/accept", "/api/hooks/github", "/api/hooks/app/{id}", "/api/health"];
 /// Answers for anybody signed in, but only about their own account or projects.
-const FILTERED: &[&str] = &["/api/overview", "/api/analytics", "/api/engines", "/api/templates", "/api/git", "/api/account/password", "/api/account/totp"];
+const FILTERED: &[&str] = &["/api/overview", "/api/analytics", "/api/engines", "/api/templates", "/api/git", "/api/account/password", "/api/account/totp", "/api/account/tokens", "/api/account/tokens/{id}"];
 fn all_routes() -> Vec<&'static str> {
     [include_str!("mod.rs"), include_str!("apps.rs"), include_str!("data.rs"), include_str!("server.rs"), include_str!("settings.rs"), include_str!("team.rs"), include_str!("templates.rs"), include_str!("terminal.rs")]
         .iter()
@@ -1053,6 +1053,21 @@ async fn local_details_stay_local() {
     assert!(crate::upgrade::check_key(&s.ctx).await.is_err());
 }
 
+#[tokio::test]
+async fn a_new_version_is_offered_to_admins() {
+    let s = Server::new().await;
+    let offer = async || s.ok("GET", "/api/state", json!({})).await["upgrade"].clone();
+    assert!(offer().await.is_null());
+    for (found, offered) in [("99.0.0", json!("99.0.0")), (crate::upgrade::VERSION, Value::Null), ("0.0.1", Value::Null)] {
+        s.ctx.db.set_setting("latest_version", found.into()).await.unwrap();
+        assert_eq!(offer().await, offered, "{found}");
+        assert_eq!(s.ok("GET", "/api/upgrade", json!({})).await["offer"], offered, "{found}");
+    }
+    s.ctx.db.set_setting("latest_version", "99.0.0".into()).await.unwrap();
+    s.ctx.db.write(|c| Ok(c.execute("UPDATE users SET role='viewer'", [])?)).await.unwrap();
+    assert!(offer().await.is_null());
+}
+
 /// Not a test: serves the dashboard with fake containers, for trying the
 /// interface without Linux or Docker. Run with:
 ///   cargo test demo -- --ignored --nocapture
@@ -1071,4 +1086,71 @@ async fn demo() {
     }
     println!("https://localhost:8443  me@example.com / correct horse");
     tokio::signal::ctrl_c().await.unwrap();
+}
+
+#[tokio::test]
+async fn assistants_reach_the_api_with_a_token_and_no_further() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({"SECRET": "very-secret"})).await;
+    s.wait(&d).await;
+
+    let new = json!({"name": "laptop", "read_only": false, "password": "wrong password"});
+    assert_eq!(s.call("POST", "/api/account/tokens", new).await.0, 403, "a session alone cannot make a token");
+    let full = s.ok("POST", "/api/account/tokens", json!({"name": "laptop", "read_only": false, "password": "correct horse"})).await["token"].as_str().unwrap().to_owned();
+    let read = s.ok("POST", "/api/account/tokens", json!({"name": "phone", "read_only": true, "password": "correct horse"})).await["token"].as_str().unwrap().to_owned();
+
+    let send = async |token: &str, origin: Option<&str>, body: Value| {
+        let mut req = axum::http::Request::builder().method("POST").uri("/mcp").header("host", "panel.example.com").header("authorization", format!("Bearer {token}"));
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        let r = s.raw(req.body(Body::from(body.to_string())).unwrap()).await;
+        let status = r.status().as_u16();
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap_or_default())
+    };
+    let rpc = |method: &str, params: Value| json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let tool = async |token: &str, name: &str, args: Value| {
+        let (st, r) = send(token, None, rpc("tools/call", json!({"name": name, "arguments": args}))).await;
+        assert_eq!(st, 200, "{r}");
+        r
+    };
+
+    assert_eq!(send("hosty_wrong", None, rpc("ping", json!({}))).await.0, 401);
+    assert_eq!(send(&full, Some("https://evil.example"), rpc("ping", json!({}))).await.0, 403);
+    assert_eq!(send(&full, Some("https://panel.example.com"), rpc("ping", json!({}))).await.0, 200);
+    let hello = send(&full, None, rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}}))).await.1;
+    assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(send(&full, None, json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await.0, 202);
+
+    let names = async |token: &str| -> Vec<String> {
+        let r = send(token, None, rpc("tools/list", json!({}))).await.1;
+        r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+    };
+    let (all, few) = (names(&full).await, names(&read).await);
+    assert!(all.iter().any(|n| n == "app_action") && !few.iter().any(|n| n == "app_action" || n == "variable_names"));
+    assert!(tool(&read, "app_action", json!({"id": app, "action": "stop"})).await["error"].is_object(), "a read-only token changes nothing");
+
+    let text = |r: &Value| r["result"]["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(text(&tool(&read, "overview", json!({})).await).contains(&app));
+    let log = tool(&full, "deployment_log", json!({"id": d})).await;
+    assert!(!text(&log).is_empty() && !text(&log).contains("data:"), "{}", text(&log));
+
+    // Variables change one by one, and their values are never shown.
+    let r = tool(&full, "change_variables", json!({"id": app, "set": {"ADDED": "1"}})).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert_eq!(s.ok("GET", &format!("/api/apps/{app}/env"), json!({})).await, json!({"SECRET": "very-secret", "ADDED": "1"}));
+    let seen = text(&tool(&full, "variable_names", json!({"id": app})).await);
+    assert!(seen.contains("SECRET") && !seen.contains("very-secret"));
+    assert!(text(&tool(&full, "update_app", json!({"id": app, "compose": "services:"})).await).contains("unknown argument"));
+    let audit = s.ok("GET", "/api/audit", json!({})).await;
+    assert!(audit[0]["user"].as_str().unwrap().contains("(token laptop)"), "{audit}");
+
+    // The newest revision names itself in every request.
+    let meta = json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}});
+    assert_eq!(send(&full, None, rpc("tools/list", meta.clone())).await.1["error"]["code"], -32020, "its headers are required");
+
+    // Changing the password ends all tokens.
+    s.ok("POST", "/api/account/password", json!({"current": "correct horse", "new": "battery staple"})).await;
+    assert_eq!(send(&full, None, rpc("ping", json!({}))).await.0, 401);
 }
