@@ -174,7 +174,9 @@ pub fn dump(engine: &str) -> Option<(&'static str, &'static str)> {
         ),
         "mongodb" => (
             r#"exec mongodump --quiet --uri "mongodb://app:$PASSWORD@127.0.0.1/?authSource=admin" --archive"#,
-            r#"exec mongorestore --quiet --uri "mongodb://app:$PASSWORD@127.0.0.1/?authSource=admin" --archive --drop --stopOnError --nsExclude 'admin.*' --nsExclude 'config.*'"#,
+            // Collections made after the backup have to go too.
+            r#"set -e; mongosh --quiet "mongodb://app:$PASSWORD@127.0.0.1/admin" --eval 'db.getMongo().getDBNames().filter(n => !["admin", "config", "local"].includes(n)).forEach(n => db.getSiblingDB(n).dropDatabase())' </dev/null >&2
+             exec mongorestore --quiet --uri "mongodb://app:$PASSWORD@127.0.0.1/?authSource=admin" --archive --drop --stopOnError --nsExclude 'admin.*' --nsExclude 'config.*'"#,
         ),
         _ => return None,
     })
