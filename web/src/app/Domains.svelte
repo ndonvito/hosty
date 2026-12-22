@@ -50,7 +50,7 @@
           <a class="link font-medium wrap-anywhere" href="{x.cert ? 'https' : 'http'}://{x.host}" target="_blank" rel="noreferrer">{x.host}</a>
           {#if x.redirect_to}<p class="text-sm text-dim">Redirects to {x.redirect_to}</p>{/if}
         </div>
-        <div class="flex items-center gap-4">
+        <div class="flex flex-wrap items-center gap-2">
           {#if x.cert}<Status kind="good" text="Secure" />
           {:else if x.https}<Status kind="warn" text={r && !r.ok ? 'Waiting for DNS' : 'Getting certificate'} />
           {:else}<Status kind="dim" text="Without HTTPS" />{/if}
@@ -65,10 +65,10 @@
           {#if can.create}<button class="link" onclick={() => act(async () => { await api('PATCH', `${path}/${x.id}`, { proxied: !r.proxied }); dns[x.id] = { ...r, proxied: !r.proxied }; }, 'Changed at Cloudflare')}>{r.proxied ? 'Turn off' : 'Turn on'}</button>{/if}{/if}</p>
       {/if}
       {#if r?.ssl_mode === 'flexible'}
-        <p class="note mt-3">Cloudflare connects to this server without encryption (SSL mode "Flexible"), which causes endless redirects. Change it to "Full (strict)" in Cloudflare under SSL/TLS.</p>
+        <p class="strip">Cloudflare connects to this server without encryption (SSL mode "Flexible"), which causes endless redirects. Change it to "Full (strict)" in Cloudflare under SSL/TLS.</p>
       {/if}
       {#if x.https && !x.cert}
-        <div class="note mt-3">
+        <div class="strip">
           {#if r && !r.ok}
             <p>{r.found.length ? `This domain points to ${r.found.join(', ')}.` : 'This domain has no DNS record yet.'} Add this record where you manage the domain:</p>
             <dl class="mt-2 grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1">

@@ -75,3 +75,4 @@ export function every(schedule: string): string {
   if (week === '*' && /^\d+$/.test(day)) return `On day ${day} of every month ${at}`;
   return schedule;
 }
+export const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;

@@ -14,6 +14,7 @@ pub struct Config {
     /// Certificate of a private certificate authority, for testing or company networks.
     pub acme_ca: Option<PathBuf>,
     pub cloudflare_api: String,
+    pub github_api: String,
     /// Where new versions are published.
     pub releases: String,
 }
@@ -45,6 +46,7 @@ impl Config {
             ),
             acme_ca: Some(PathBuf::from(var("HOSTY_ACME_CA", ""))).filter(|p| !p.as_os_str().is_empty()),
             cloudflare_api: var("HOSTY_CLOUDFLARE_API", "https://api.cloudflare.com/client/v4"),
+            github_api: var("HOSTY_GITHUB_API", "https://api.github.com").trim_end_matches('/').into(),
             releases: var("HOSTY_RELEASES", "https://github.com/NDonvito/hosty/releases").trim_end_matches('/').into(),
         })
     }

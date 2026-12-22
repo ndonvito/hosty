@@ -61,6 +61,19 @@ pub struct Managed {
     pub name: String,
     pub running: bool,
 }
+/// A container that runs now, whoever started it.
+pub struct Running {
+    pub id: String,
+    pub name: String,
+    pub owner: Owner,
+}
+#[derive(Debug, PartialEq)]
+pub enum Owner {
+    App(String),
+    Database(String),
+    /// Not made by hosty.
+    None,
+}
 /// An open shell inside a container.
 pub struct Terminal {
     pub id: String,
@@ -83,6 +96,9 @@ pub trait Engine: Send + Sync {
     async fn remove(&self, id: &str) -> Result<()>;
     async fn list(&self) -> Result<Vec<Managed>>;
     async fn databases(&self) -> Result<Vec<Managed>>;
+    async fn running(&self) -> Result<Vec<Running>>;
+    /// Whether containers go on while Docker itself restarts.
+    async fn keeps_containers(&self) -> bool;
     async fn pause(&self, id: &str) -> Result<()>;
     async fn unpause(&self, id: &str) -> Result<()>;
     /// Runs a shell command in a container: (exit code, last output).
@@ -274,6 +290,24 @@ impl Engine for RealDocker {
     }
     async fn databases(&self) -> Result<Vec<Managed>> {
         self.labelled(LABEL_DATABASE).await
+    }
+    async fn keeps_containers(&self) -> bool {
+        self.0.info().await.is_ok_and(|i| i.live_restore_enabled == Some(true))
+    }
+    async fn running(&self) -> Result<Vec<Running>> {
+        let all = self.0.list_containers(None::<bollard::query_parameters::ListContainersOptions>).await?;
+        Ok(all
+            .into_iter()
+            .filter_map(|c| {
+                let mut l = c.labels.unwrap_or_default();
+                let owner = match (l.remove(LABEL_APP).or_else(|| l.remove("hosty.compose")), l.remove(LABEL_DATABASE)) {
+                    (_, Some(d)) => Owner::Database(d),
+                    (Some(a), _) => Owner::App(a),
+                    _ => Owner::None,
+                };
+                Some(Running { id: c.id?, name: c.names.and_then(|n| n.into_iter().next()).unwrap_or_default().trim_start_matches('/').into(), owner })
+            })
+            .collect())
     }
     async fn pause(&self, id: &str) -> Result<()> {
         Ok(self.0.pause_container(id).await?)

@@ -6,7 +6,7 @@ use crate::{
     db::{self, now},
     docker::RunSpec,
     git,
-    notify::{self, Event},
+    notify::{self, About, Event, Level},
     proxy::{self, AppRoute, Route, Target},
     shield::Preset,
 };
@@ -35,6 +35,8 @@ pub struct App {
     pub slug: String,
     pub source_kind: String,
     pub repo_url: String,
+    #[serde(skip)]
+    pub repo_id: Option<i64>,
     pub source_id: Option<String>,
     pub branch: String,
     pub image: String,
@@ -75,6 +77,7 @@ impl App {
             slug: r.get("slug")?,
             source_kind: r.get("source_kind")?,
             repo_url: r.get("repo_url")?,
+            repo_id: r.get("repo_id")?,
             source_id: r.get("source_id")?,
             branch: r.get("branch")?,
             image: r.get("image")?,
@@ -196,6 +199,7 @@ pub async fn worker(ctx: Arc<Ctx>) {
                     // A separate task, so that a panic still ends in "failed".
                     let (c2, i2, a2) = (ctx.clone(), id.clone(), app.clone());
                     if let Err(e) = tokio::spawn(async move { execute(&c2, &i2, &a2, &token).await }).await {
+                        notify::send(&ctx, Event::DeployFailed, Level::Bad, About::App(app), "A deployment failed", &format!("internal error: {e}"));
                         _ = finish(&ctx, &id, "failed", &format!("internal error: {e}"), "").await;
                     }
                     ctx.running().remove(&id);
@@ -241,6 +245,25 @@ async fn step(ctx: &Ctx, id: &str, name: &'static str) -> Result<()> {
 async fn execute(ctx: &Arc<Ctx>, id: &str, app_id: &str, cancel: &CancellationToken) {
     let path = ctx.cfg.log_path(id);
     let work = ctx.cfg.data_dir.join("builds").join(id);
+    let about = async || {
+        let i = id.to_owned();
+        let q = "SELECT a.name,d.reason,a.branch,d.commit_msg,substr(d.commit_sha,1,7),d.started_at FROM deployments d JOIN apps a ON a.id=d.app_id WHERE d.id=?";
+        let r = ctx.db.read(move |c| Ok(c.query_row(q, [i], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?)).await;
+        r.ok().flatten()
+    };
+    let tell = |event, level, title: String, text: &str| notify::send(ctx, event, level, About::App(app_id.to_owned()), &title, text);
+    type Facts = (String, String, String, String, String, i64);
+    if let Some((name, reason, branch, ..)) = about().await as Option<Facts> {
+        let why = match reason.as_str() {
+            "push" => format!("After a push to {branch}"),
+            "manual" => "Started by hand".into(),
+            "rollback" => "Going back to an earlier version".into(),
+            APPLY => "With new settings".into(),
+            "pull request" => format!("For a pull request from {branch}"),
+            _ => String::new(),
+        };
+        tell(Event::DeployStarted, Level::Info, format!("Deploying {name}"), &why);
+    }
     let result = async {
         let log = Log::create(&path).await?;
         let r = pipeline(ctx, id, app_id, &work, &log, cancel).await;
@@ -252,27 +275,35 @@ async fn execute(ctx: &Arc<Ctx>, id: &str, app_id: &str, cancel: &CancellationTo
     }
     .await;
     _ = tokio::fs::remove_dir_all(&work).await;
-    let i = id.to_owned();
-    let about = ctx.db.read(move |c| Ok(c.query_row("SELECT a.name,d.commit_msg FROM deployments d JOIN apps a ON a.id=d.app_id WHERE d.id=?", [i], |r| Ok((r.get(0)?, r.get(1)?)))?));
-    let (name, message): (String, String) = about.await.unwrap_or_default();
-    // Without a name the app was deleted in the meantime, and nobody needs to hear about it.
-    let tell = |event, title: String, text: &str| if !name.is_empty() { notify::send(ctx, event, &title, text) };
+    // Nothing when the app was deleted in the meantime: nobody needs to hear about it then.
+    let facts: Option<Facts> = about().await;
+    let tell = |event, level, title: &str, text: &str| {
+        if let Some((name, _, _, message, sha, _)) = &facts {
+            let commit = [sha.as_str(), message].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            let text = [text, &commit].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+            tell(event, level, title.replace("{}", name), &text);
+        }
+    };
     let saved = match result {
         Ok(()) => {
             if let Err(e) = prune_images(ctx, app_id).await {
                 tracing::warn!("cannot remove old images: {e:#}");
             }
-            tell(Event::Deployed, format!("{name} was deployed"), &message);
+            let took = now() - facts.as_ref().map_or_else(now, |f| f.5);
+            tell(Event::Deployed, Level::Good, "{} was deployed", &format!("Took {}", if took < 60 { format!("{took} s") } else { format!("{} min {} s", took / 60, took % 60) }));
             Ok(())
         }
-        Err(_) if cancel.is_cancelled() => finish(ctx, id, "canceled", "", "").await,
+        Err(_) if cancel.is_cancelled() => {
+            tell(Event::DeployStarted, Level::Info, "Deploying {} was canceled", "");
+            finish(ctx, id, "canceled", "", "").await
+        }
         Err(e) => {
             let text = tokio::fs::read_to_string(&path).await.unwrap_or_default();
             let start = text.floor_char_boundary(text.len().saturating_sub(6000));
             let error = format!("{e:#}");
             let hint = e.downcast_ref::<Hinted>().map_or_else(|| build::hint(&text[start..]).to_owned(), |h| h.hint.clone());
             tracing::warn!("deployment {id} failed: {error}");
-            tell(Event::DeployFailed, format!("Deploying {name} failed"), &format!("{error}\n{hint}\n{message}"));
+            tell(Event::DeployFailed, Level::Bad, "Deploying {} failed", format!("{error}\n{hint}").trim());
             finish(ctx, id, "failed", &error, &hint).await
         }
     };
@@ -388,17 +419,17 @@ async fn build_turn<'a>(ctx: &'a Ctx, id: &str, log: &Log, cancel: &Cancellation
 /// Downloads the app's branch into `work`/src.
 async fn checkout(ctx: &Ctx, id: &str, app: &App, work: &std::path::Path, log: &Log, cancel: &CancellationToken) -> Result<std::path::PathBuf> {
     step(ctx, id, "clone").await?;
-    log.step(&format!("Downloading {} ({})", app.repo_url, app.branch)).await;
+    let place = git::locate(ctx, app.source_id.as_deref(), &git::check_url(&app.repo_url)?, app.repo_id).await?;
+    git::moved(ctx, app, &place.url, place.id).await?;
+    log.step(&format!("Downloading {} ({})", place.url, app.branch)).await;
     tokio::fs::create_dir_all(work).await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(work, std::fs::Permissions::from_mode(0o700))?;
     }
-    let url = git::check_url(&app.repo_url)?;
-    let login = git::login(ctx, app.source_id.as_deref(), &url).await?;
     let src = work.join("src");
-    build::run(git::clone(&url, &app.branch, &src, login.as_ref()), log, cancel)
+    build::run(git::clone(&place.url, &app.branch, &src, place.login.as_ref()), log, cancel)
         .await
         .map_err(|e| hinted(format!("cannot download the repository: {e:#}"), "Check that the branch exists and that the Git connection has access to this repository."))?;
     let (sha, msg) = git::head(&src).await?;

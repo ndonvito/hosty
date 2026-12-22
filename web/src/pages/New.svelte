@@ -94,7 +94,7 @@
   <div class="flex flex-col gap-5">
   <fieldset>
     <legend class="mb-2 font-medium">Where is the code?</legend>
-    <div class="grid gap-3 sm:grid-cols-[repeat(auto-fit,minmax(12rem,1fr))]">
+    <div class="flex flex-wrap gap-2">
     {#each github as g (g.id)}
       <label class="choice"><input type="radio" name="from" checked={from === g.id} onchange={() => choose(g.id)} /> GitHub, {g.name}</label>
     {/each}

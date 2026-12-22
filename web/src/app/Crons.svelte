@@ -51,7 +51,7 @@
           </div>
           {#if opened === j.id}
             <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-            <pre class="mt-3 max-h-72 overflow-auto rounded-md border border-line bg-sunk p-3 font-mono text-[0.8125rem] wrap-anywhere whitespace-pre-wrap" tabindex="0">{j.last_output || 'It printed nothing.'}</pre>
+            <pre class="strip max-h-72 overflow-auto font-mono text-[0.8125rem] wrap-anywhere whitespace-pre-wrap" tabindex="0">{j.last_output || 'It printed nothing.'}</pre>
           {/if}
         </li>
       {:else}<li class="px-4 py-3.5 text-dim">No jobs. Add one to run a command inside the app at fixed times.</li>{/each}

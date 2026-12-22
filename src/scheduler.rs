@@ -3,8 +3,8 @@
 use crate::{
     Ctx, backups, cron,
     db::{self, now},
-    monitor,
-    notify::{self, Event},
+    git, monitor,
+    notify::{self, About, Event, Level},
     stats, upgrade,
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,8 @@ use std::{
 
 const KEEP_METRICS: i64 = 7 * 86400;
 
+const INTERRUPTED: &str = "hosty restarted while this ran";
+
 #[derive(Default)]
 struct Memory {
     /// CPU time at the last sample: microseconds, or (busy, all) ticks.
@@ -24,7 +26,11 @@ struct Memory {
     server_cpu: Option<(u64, u64)>,
     /// How many minutes in a row an app has been down.
     down: HashMap<String, u32>,
+    /// Running databases, unless Docker did not answer.
+    databases: Option<HashSet<String>>,
     disk_full: bool,
+    /// How many minutes in a row there has been too little memory.
+    memory_full: u32,
 }
 
 pub async fn run(ctx: Arc<Ctx>) {
@@ -52,6 +58,11 @@ pub async fn run(ctx: Arc<Ctx>) {
         if !started {
             started = true;
             upgrade::settle(&ctx).await;
+            if let Err(e) = news(&ctx).await {
+                tracing::warn!("cannot tell what is new: {e:#}");
+            }
+            let ctx = ctx.clone();
+            tokio::spawn(async move { git::follow_all(&ctx).await });
         }
         if at.div_euclid(86400) != last.div_euclid(86400)
             && let Err(e) = tidy(&ctx).await
@@ -73,13 +84,17 @@ async fn sample(ctx: &Ctx, m: &mut Memory, at: i64) -> Result<()> {
         }
         m.server_cpu = Some(cpu);
     }
+    m.databases = None;
+    let mut up = HashSet::new();
     let mut pids = ctx.pids().clone();
     let databases = ctx.db.read(|c| db::rows(c, "SELECT id,container_id FROM databases WHERE container_id IS NOT NULL AND desired='running'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))).await?;
     for (id, container) in databases {
         if let Some(pid) = ctx.docker.inspect(&container).await?.filter(|s| s.running).and_then(|s| s.pid) {
+            up.insert(id.clone());
             pids.insert(id, pid);
         }
     }
+    m.databases = Some(up);
     m.cpu.retain(|k, _| pids.contains_key(k));
     for (id, pid) in pids {
         let u = monitor::container(pid);
@@ -113,26 +128,46 @@ async fn alerts(ctx: &Ctx, m: &mut Memory) -> Result<()> {
             )
         })
         .await?;
-    let up = ctx.pids().keys().cloned().collect::<HashSet<_>>();
-    m.down.retain(|id, _| apps.iter().any(|a| a.0 == *id));
-    for (id, name) in apps {
+    let mut up = ctx.pids().keys().cloned().collect::<HashSet<_>>();
+    let mut all: Vec<_> = apps.into_iter().map(|(id, name)| (About::App(id.clone()), id, name)).collect();
+    if let Some(running) = &m.databases {
+        up.extend(running.iter().cloned());
+        let databases: Vec<(String, String)> = ctx.db.read(|c| db::rows(c, "SELECT id,name FROM databases WHERE desired='running' AND state='ready'", [], |r| Ok((r.get(0)?, r.get(1)?)))).await?;
+        let restoring: HashSet<String> = ctx.restores().iter().filter(|r| r.1.0 == "running").map(|r| r.0.clone()).collect();
+        all.extend(databases.into_iter().filter(|d| !restoring.contains(&d.0)).map(|(id, name)| (About::Database(id.clone()), id, format!("Database {name}"))));
+        m.down.retain(|id, _| all.iter().any(|a| a.1 == *id));
+    }
+    for (about, id, name) in all {
         if up.contains(&id) {
             if m.down.remove(&id).is_some_and(|n| n >= 2) {
-                notify::send(ctx, Event::Down, &format!("{name} is running again"), "");
+                notify::send(ctx, Event::Down, Level::Good, about, &format!("{name} is running again"), "");
             }
             continue;
         }
         let n = m.down.entry(id).or_insert(0);
         *n += 1;
         if *n == 2 {
-            notify::send(ctx, Event::Down, &format!("{name} is down"), "The app stopped and did not come back by itself. Its log in hosty shows why.");
+            notify::send(ctx, Event::Down, Level::Bad, about, &format!("{name} is down"), "It stopped and did not come back by itself. Its log in hosty shows why.");
         }
     }
-    if let Some((used, all)) = monitor::server(&ctx.cfg.data_dir).disk.filter(|d| d.1 > 0) {
+    let s = monitor::server(&ctx.cfg.data_dir);
+    if let Some((used, all)) = s.memory.filter(|d| d.1 > 0) {
+        let part = used * 100 / all;
+        // A short peak is normal, for example during a build.
+        if part >= 95 || m.memory_full >= 5 && part >= 85 {
+            m.memory_full += 1;
+        } else {
+            m.memory_full = 0;
+        }
+        if m.memory_full == 5 {
+            notify::send(ctx, Event::Server, Level::Bad, About::Server, "The server is running out of memory", &format!("{part}% has been in use for 5 minutes. Apps become slow, or are stopped by the system."));
+        }
+    }
+    if let Some((used, all)) = s.disk.filter(|d| d.1 > 0) {
         let part = used * 100 / all;
         if part >= 90 && !m.disk_full {
             m.disk_full = true;
-            notify::send(ctx, Event::Server, "The server's disk is almost full", &format!("{part}% is in use. Builds, databases and backups fail when it is full."));
+            notify::send(ctx, Event::Server, Level::Bad, About::Server, "The server's disk is almost full", &format!("{part}% is in use. Builds, databases and backups fail when it is full."));
             clean(ctx).await?;
         } else if part < 85 {
             m.disk_full = false;
@@ -175,12 +210,16 @@ async fn crons(ctx: &Arc<Ctx>, last: i64, at: i64) -> Result<()> {
 /// Runs a cron job inside its app's container.
 pub async fn run_cron(ctx: &Ctx, id: &str) -> Result<()> {
     let i = id.to_owned();
-    let (container, command) = ctx
+    let (container, app, command, failed) = ctx
         .db
         .write(move |c| {
             let n = c.execute("UPDATE crons SET running=1,last_run=? WHERE id=? AND running=0", params![now(), i])?;
             ensure!(n == 1, "this job is still running");
-            Ok(c.query_row("SELECT a.container_id,c.command FROM crons c JOIN apps a ON a.id=c.app_id WHERE c.id=?", [i], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))?)
+            Ok(c.query_row(
+                "SELECT a.container_id,a.id,c.command,coalesce(c.last_code,0)<>0 AND c.last_output<>? FROM crons c JOIN apps a ON a.id=c.app_id WHERE c.id=?",
+                [INTERRUPTED, &i],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?)),
+            )?)
         })
         .await?;
     let r = match container {
@@ -188,6 +227,14 @@ pub async fn run_cron(ctx: &Ctx, id: &str) -> Result<()> {
         None => Err(anyhow::anyhow!("the app has not been deployed yet")),
     };
     let (code, out) = r.unwrap_or_else(|e| (-1, format!("{e:#}")));
+    // Only when it changes, because a job may run every minute.
+    let short: String = command.chars().take(80).collect();
+    if code != 0 && !failed {
+        let end = &out[out.floor_char_boundary(out.len().saturating_sub(600))..];
+        notify::send(ctx, Event::Cron, Level::Bad, About::App(app), &format!("Cron job failed: {short}"), &format!("{end}\nThe next message comes when it works again."));
+    } else if code == 0 && failed {
+        notify::send(ctx, Event::Cron, Level::Good, About::App(app), &format!("Cron job works again: {short}"), "");
+    }
     let start = out.floor_char_boundary(out.len().saturating_sub(4000));
     let (i, out) = (id.to_owned(), out[start..].to_owned());
     ctx.db
@@ -214,15 +261,39 @@ async fn plans(ctx: &Arc<Ctx>, at: i64) -> Result<()> {
             ctx.db.write(move |c| Ok(c.execute("UPDATE backup_plans SET last_run=? WHERE id=?", params![at, i])?)).await?;
             if let Err(e) = backups::start(ctx, &kind, &target, &place, &id).await {
                 tracing::warn!("cannot start a backup: {e:#}");
-                notify::send(ctx, Event::Backup, "A backup could not start", &format!("{e:#}"));
+                notify::send(ctx, Event::Backup, Level::Bad, About::backup(&kind, &target), "A backup could not start", &format!("{e:#}"));
             }
         }
     }
     Ok(())
 }
 
+/// What happened to the server while hosty was not running.
+async fn news(ctx: &Ctx) -> Result<()> {
+    let boot = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id").await.unwrap_or_default().trim().to_owned();
+    let say = |title: &str, text: &str| notify::send(ctx, Event::News, Level::Info, About::Server, title, text);
+    if ctx.db.setting("boot").await?.is_some_and(|b| b != boot) {
+        say("The server restarted", "hosty is running again.");
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    if let Some(old) = ctx.db.setting("version").await?.filter(|v| upgrade::newer(version, v)) {
+        say(&format!("hosty was upgraded to {version}"), &format!("From version {old}."));
+    }
+    ctx.db.set_setting("boot", boot).await?;
+    ctx.db.set_setting("version", version.into()).await?;
+    let last = upgrade::status(&ctx.cfg)["last"].take();
+    let at = last["at"].to_string();
+    if last["state"] == "failed" && last["at"].as_i64().is_some_and(|a| a > now() - 3600) && ctx.db.setting("upgrade_failed").await?.as_deref() != Some(&at) {
+        notify::send(ctx, Event::Server, Level::Bad, About::Server, "Upgrading hosty failed", last["message"].as_str().unwrap_or_default());
+        ctx.db.set_setting("upgrade_failed", at).await?;
+    }
+    Ok(())
+}
+
 /// Once a day.
-async fn tidy(ctx: &Ctx) -> Result<()> {
+async fn tidy(ctx: &Arc<Ctx>) -> Result<()> {
+    let c = ctx.clone();
+    tokio::spawn(async move { git::follow_all(&c).await });
     let logs = ctx
         .db
         .write(|c| {
@@ -273,7 +344,7 @@ pub async fn history(ctx: &Ctx, target: String, hours: i64) -> Result<Vec<(i64, 
 
 /// Jobs that were running when hosty stopped.
 pub async fn recover(ctx: &Ctx) -> Result<()> {
-    ctx.db.write(|c| Ok(c.execute("UPDATE crons SET running=0,last_code=-1,last_output='hosty restarted while this ran' WHERE running=1", [])?)).await?;
+    ctx.db.write(|c| Ok(c.execute("UPDATE crons SET running=0,last_code=-1,last_output=? WHERE running=1", [INTERRUPTED])?)).await?;
     Ok(())
 }
 pub async fn cron_app(ctx: &Ctx, id: &str) -> Result<String> {

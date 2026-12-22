@@ -42,9 +42,9 @@
 </script>
 
 {#if !open || ended}
-  <div class="flex flex-wrap items-center gap-3 {open ? 'mb-3' : ''}">
+  <div class="flex flex-wrap items-center gap-3 p-4">
     <button class="btn btn-main" onclick={start}>{open ? 'Open again' : 'Open terminal'}</button>
     {#if !open}<p class="text-dim">Opens a shell inside the container. What you change there is lost with the next deployment, except in volumes.</p>{/if}
   </div>
 {/if}
-<div bind:this={box} class={open ? 'h-[min(34rem,65vh)] overflow-hidden rounded-lg bg-[#16151a] p-3' : ''}></div>
+<div bind:this={box} class={open ? 'h-[min(34rem,65vh)] overflow-hidden bg-[#16151a] p-4' : ''}></div>

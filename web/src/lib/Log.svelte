@@ -9,23 +9,29 @@
   let stick = true;
   let box: HTMLDivElement;
 
+  // The same text again must not start the log again: pages read their data every few seconds.
+  const at = $derived(path);
+
   $effect(() => {
+    const from = at;
     let stop = () => {};
     let retry: ReturnType<typeof setTimeout>;
     let pending: string[] = [];
     let frame = 0;
+    // Old lines stay until there are new ones, so nothing flashes.
+    let fresh = true;
     // Many lines can arrive at once; draw them together.
     const add = (s: string) => {
       pending.push(...s.split('\n'));
       frame ||= requestAnimationFrame(() => {
-        lines = lines.concat(pending).slice(-MAX);
+        lines = (fresh ? pending : lines.concat(pending)).slice(-MAX);
+        fresh = false;
         pending = [];
         frame = 0;
       });
     };
     const connect = () => {
-      lines = [];
-      stop = follow(path, add, () => {
+      stop = follow(from, () => { fresh = true; pending = []; }, add, () => {
         onend?.();
         if (live) retry = setTimeout(connect, 3000);
       });
@@ -50,15 +56,15 @@
   };
 </script>
 
-<div class="flex flex-col gap-2">
+<div>
   {#if live}
-    <input class="input max-w-sm" type="search" placeholder="Filter lines" aria-label="Filter log lines" bind:value={filter} />
+    <div class="border-b border-line p-3"><input class="input max-w-sm" type="search" placeholder="Filter lines" aria-label="Filter log lines" bind:value={filter} /></div>
   {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     bind:this={box}
     onscroll={() => (stick = box.scrollHeight - box.scrollTop - box.clientHeight < 40)}
-    class="{live ? 'h-[min(32rem,60vh)]' : 'max-h-[min(32rem,60vh)]'} overflow-auto rounded-md border border-line bg-sunk p-3 font-mono text-[0.8125rem] leading-relaxed"
+    class="{live ? 'h-[min(32rem,60vh)]' : 'max-h-[min(32rem,60vh)]'} overflow-auto bg-sunk px-4 py-3 font-mono text-[0.8125rem] leading-relaxed"
     tabindex="0"
     role="log"
     aria-live="off"

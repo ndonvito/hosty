@@ -9,6 +9,7 @@
   import Cloud from '@lucide/svelte/icons/cloud';
   import Cpu from '@lucide/svelte/icons/cpu';
   import DatabaseIcon from '@lucide/svelte/icons/database';
+  import FolderKanban from '@lucide/svelte/icons/folder-kanban';
   import GitBranch from '@lucide/svelte/icons/git-branch';
   import Globe from '@lucide/svelte/icons/globe';
   import Hammer from '@lucide/svelte/icons/hammer';
@@ -18,6 +19,8 @@
   import LayoutDashboard from '@lucide/svelte/icons/layout-dashboard';
   import LayoutGrid from '@lucide/svelte/icons/layout-grid';
   import LogOut from '@lucide/svelte/icons/log-out';
+  import PanelLeftClose from '@lucide/svelte/icons/panel-left-close';
+  import PanelLeftOpen from '@lucide/svelte/icons/panel-left-open';
   import Rocket from '@lucide/svelte/icons/rocket';
   import ScrollText from '@lucide/svelte/icons/scroll-text';
   import Search from '@lucide/svelte/icons/search';
@@ -30,9 +33,10 @@
   import Variable from '@lucide/svelte/icons/variable';
   import type { Component } from 'svelte';
   import { api } from './api';
-  import { attempt, can, shared } from './state.svelte';
+  import { attempt, can, setNarrow, shared } from './state.svelte';
 
-  let { find }: { find: () => void } = $props();
+  /** `fold`: offer to show only the icons, which is what `narrow` does. */
+  let { find, narrow = false, fold = false }: { find: () => void; narrow?: boolean; fold?: boolean } = $props();
   type Item = [href: string, name: string, icon: Component];
   const parts = $derived(shared.path.split('/').filter(Boolean));
   const inApp = $derived(parts[0] === 'apps' && !!parts[1]);
@@ -49,7 +53,7 @@
     }
     if (!inApp)
       return [
-        ['', [['/', 'Dashboard', LayoutDashboard], ['/analytics', 'Analytics', ChartLine], ...some(can.whole, ['/monitoring', 'Monitoring', Gauge])]],
+        ['', [['/', 'Dashboard', LayoutDashboard], ['/projects', 'Projects', FolderKanban], ['/analytics', 'Analytics', ChartLine], ...some(can.whole, ['/monitoring', 'Monitoring', Gauge])]],
         ['Infrastructure', [
           ...some(can.whole, ['/protection', 'Protection', Shield]),
           ...some(can.admin, ['/backups', 'Backups', Archive]),
@@ -80,44 +84,81 @@
       ['Observe', [[`${a}/analytics`, 'Analytics', ChartLine], [`${a}/monitoring`, 'Monitoring', Gauge], [`${a}/logs`, 'Logs', ScrollText], ...command([`${a}/terminal`, 'Terminal', Terminal])]],
     ];
   });
-  const active = (href: string) => shared.path === href || (href === '/' && ['new', 'templates', 'new-database'].includes(parts[0]));
+  const active = (href: string) => shared.path === href || (href === '/projects' && parts[0] === 'projects') || (href === '/' && ['new', 'templates', 'new-database'].includes(parts[0]));
+
+  /** The name of the icon under the pointer or with the focus. */
+  let tip = $state<{ text: string; top: number } | null>(null);
+  const names = (text: string) => {
+    const show = (e: Event) => {
+      if (!narrow) return;
+      const r = (e.currentTarget as Element).getBoundingClientRect();
+      tip = { text, top: r.top + r.height / 2 };
+    };
+    const hide = () => (tip = null);
+    return { onpointerenter: show, onfocus: show, onpointerleave: hide, onblur: hide, onclick: hide };
+  };
 </script>
 
+<svelte:window onkeydown={(e) => e.key === 'Escape' && (tip = null)} />
 <div class="flex h-full flex-col bg-side">
-  <a href="/" class="flex items-center gap-2.5 px-3.5 pt-4 pb-3.5">
-    <img src="/icon.svg" alt="" class="size-7" />
-    <span class="font-semibold">hosty</span><span class="font-mono text-[0.6875rem] text-dim">v{shared.version}</span>
-  </a>
-  <div class="px-2">
-    <button class="flex min-h-8 w-full items-center gap-2 rounded-lg border border-edge bg-sunk px-2.5 text-dim pointer-coarse:min-h-10" onclick={find}>
-      <Search class="size-4" /> Search <kbd class="ml-auto rounded border border-line bg-card px-1.5 font-mono text-[0.6875rem] pointer-coarse:hidden">Ctrl K</kbd>
-    </button>
+  <div class="flex items-center gap-1 pt-3.5 pb-3 {narrow ? 'flex-col px-2' : 'pr-2 pl-3.5'}">
+    <a href="/" class="flex min-w-0 items-center gap-2.5 rounded-lg {narrow ? 'pb-1.5' : 'flex-1'}" aria-label={narrow ? 'hosty' : undefined}>
+      <img src="/icon.svg" alt="" class="size-7" />
+      {#if !narrow}<span class="font-semibold">hosty</span><span class="font-mono text-[0.6875rem] text-dim">v{shared.version}</span>{/if}
+    </a>
+    {#if fold}
+      {const label = $derived(narrow ? 'Expand sidebar' : 'Collapse sidebar')}
+      {const n = $derived(names(label))}
+      <button class="btn-icon" aria-label={label} aria-expanded={!narrow} title={narrow ? undefined : label} {...n} onclick={() => { n.onclick(); setNarrow(!narrow); }}>{#if narrow}<PanelLeftOpen />{:else}<PanelLeftClose />{/if}</button>
+    {/if}
   </div>
-  <nav aria-label={inApp ? 'App' : inData ? 'Database' : 'Main'} class="flex-1 overflow-y-auto px-2 py-2.5">
+  <div class={narrow ? 'flex justify-center' : 'px-2'}>
+    {#if narrow}
+      {const n = names('Search')}
+      <button class="btn-icon" aria-label="Search" {...n} onclick={() => { n.onclick(); find(); }}><Search /></button>
+    {:else}
+      <button class="flex min-h-8 w-full items-center gap-2 rounded-lg border border-edge bg-sunk px-2.5 text-dim pointer-coarse:min-h-10" onclick={find}>
+        <Search class="size-4" /> Search <kbd class="ml-auto rounded border border-line bg-card px-1.5 font-mono text-[0.6875rem] pointer-coarse:hidden">Ctrl K</kbd>
+      </button>
+    {/if}
+  </div>
+  <nav aria-label={inApp ? 'App' : inData ? 'Database' : 'Main'} class="flex flex-1 flex-col overflow-x-hidden overflow-y-auto px-2 pt-4 pb-6 {narrow ? 'gap-3' : 'gap-7'}" onscroll={() => (tip = null)}>
     {#if inApp || inData}
-      <a href="/" class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-dim hover:text-ink"><ArrowLeft class="size-4" /> Dashboard</a>
-      <div class="flex items-center gap-2.5 px-1.5 pt-1.5 pb-3">
-        <span class="tile tile-on">{#if inData}<DatabaseIcon />{:else}<Box />{/if}</span>
-        <div class="min-w-0"><p class="truncate font-medium">{shared.app?.name ?? ''}</p><p class="truncate text-xs text-dim">{shared.app?.project ?? ''}</p></div>
+      <div class={narrow ? 'flex flex-col items-center gap-2' : '-mb-3'}>
+        <a href="/" class="flex items-center gap-2 rounded-lg text-dim hover:text-ink {narrow ? 'btn-icon' : 'px-2 py-1.5'}" aria-label={narrow ? 'Dashboard' : undefined} {...names('Dashboard')}><ArrowLeft class="size-4" />{#if !narrow}Dashboard{/if}</a>
+        {#if !narrow}
+          <div class="flex items-center gap-2.5 px-1.5 pt-2 pb-1">
+            <span class="tile tile-on">{#if inData}<DatabaseIcon />{:else}<Box />{/if}</span>
+            <div class="min-w-0"><p class="truncate font-medium">{shared.app?.name ?? ''}</p><p class="truncate text-xs text-dim">{shared.app?.project ?? ''}</p></div>
+          </div>
+        {/if}
       </div>
     {/if}
-    {#each groups as [group, items] (group)}
-      {#if group}<p class="px-2 pt-3 pb-1 text-xs text-dim">{group}</p>{/if}
-      <ul class="flex flex-col gap-0.5">
-        {#each items as [href, name, Icon] (href)}
-          <li>
-            <a {href} aria-current={active(href) ? 'page' : undefined}
-              class="flex min-h-8.5 items-center gap-2.5 rounded-lg px-1.5 pointer-coarse:min-h-10 {active(href) ? 'bg-on font-medium' : 'hover:bg-on/60'}">
-              <span class="tile {active(href) ? 'tile-on' : ''}"><Icon /></span>{name}
-            </a>
-          </li>
-        {/each}
-      </ul>
+    {#each groups as [group, items], i (group)}
+      <div>
+        {#if narrow}{#if i > 0 || inApp || inData}<div class="mx-2 mb-3 border-t border-line"></div>{/if}
+        {:else if group}<p class="px-2 pb-2 text-xs text-dim">{group}</p>{/if}
+        <ul class="flex flex-col gap-0.5" aria-label={group || undefined}>
+          {#each items as [href, name, Icon] (href)}
+            <li>
+              <a {href} aria-current={active(href) ? 'page' : undefined} aria-label={narrow ? name : undefined} {...names(name)}
+                class="flex min-h-8.5 items-center gap-2.5 rounded-lg px-1.5 -outline-offset-2 pointer-coarse:min-h-10 {narrow ? 'justify-center' : ''} {active(href) ? 'bg-on font-medium' : 'hover:bg-on/60'}">
+                <span class="tile {active(href) ? 'tile-on' : ''}"><Icon /></span>{#if !narrow}<span class="truncate">{name}</span>{/if}
+              </a>
+            </li>
+          {/each}
+        </ul>
+      </div>
     {/each}
   </nav>
-  <div class="flex items-center gap-2.5 border-t border-line px-3.5 py-3">
-    <span class="flex size-7 flex-none items-center justify-center rounded-lg bg-main/15 text-xs font-semibold text-main-text uppercase" aria-hidden="true">{shared.user?.email.slice(0, 2)}</span>
-    <div class="min-w-0 flex-1"><p class="truncate text-[0.8125rem] font-medium">{shared.user?.email}</p><p class="text-xs text-dim capitalize">{shared.user?.role}</p></div>
-    <button class="btn-icon" aria-label="Sign out" title="Sign out" onclick={() => attempt(async () => { await api('POST', '/logout'); shared.user = null; })}><LogOut /></button>
+  <div class="flex items-center gap-2.5 border-t border-line py-3 {narrow ? 'justify-center' : 'px-3.5'}">
+    {#if !narrow}
+      <span class="flex size-7 flex-none items-center justify-center rounded-lg bg-main/15 text-xs font-semibold text-main-text uppercase" aria-hidden="true">{shared.user?.email.slice(0, 2)}</span>
+      <div class="min-w-0 flex-1"><p class="truncate text-[0.8125rem] font-medium">{shared.user?.email}</p><p class="text-xs text-dim capitalize">{shared.user?.role}</p></div>
+    {/if}
+    <button class="btn-icon" aria-label="Sign out" title={narrow ? undefined : 'Sign out'} {...names('Sign out')} onclick={() => attempt(async () => { await api('POST', '/logout'); shared.user = null; })}><LogOut /></button>
   </div>
 </div>
+{#if narrow && tip}
+  <div class="pointer-events-none fixed left-[4.125rem] z-30 -translate-y-1/2 rounded-lg border border-line bg-card px-2.5 py-1 text-[0.8125rem] font-medium whitespace-nowrap shadow-md" style:top="{tip.top}px" aria-hidden="true">{tip.text}</div>
+{/if}

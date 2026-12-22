@@ -26,7 +26,7 @@
 <svelte:head><title>Join · hosty</title></svelte:head>
 <main class="mx-auto w-full max-w-sm px-4 pt-[12vh] pb-12">
   <p class="mb-5 flex items-center justify-center gap-2.5 text-lg font-semibold"><img src="/icon.svg" alt="" class="size-8" /> hosty</p>
-  <div class="rounded-2xl border border-line bg-frame p-1"><div class="card p-6">
+  <div class="card p-6">
     <h1 class="text-xl">Join this server</h1>
     {#if who}
       <form onsubmit={submit} class="mt-5 flex flex-col gap-5">
@@ -39,5 +39,5 @@
       <p role="alert" class="mt-4 {error ? 'text-bad' : 'text-dim'}">{error || 'Checking the invitation'}</p>
       {#if error}<p class="mt-4"><a class="link" href="/">Sign in instead</a></p>{/if}
     {/if}
-  </div></div>
+  </div>
 </main>

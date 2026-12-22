@@ -22,7 +22,9 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 - Backups of databases, volumes and hosty itself, on the server or in S3, on a schedule, with restore.
 
 **Insight and protection**
-- Analytics without scripts or cookies, usage charts, and messages by email, Discord, Slack, Telegram or webhook.
+- Analytics without scripts or cookies, usage charts, and a list of what uses memory and CPU right now: every app and database, hosty, Docker and the system.
+- Messages to Discord, Slack, Telegram, email or your own webhook about deployments, outages, backups, cron jobs, certificates and the server. Each channel hears about everything, or only about the projects you choose.
+- Restart the server, hosty (with its proxy), Docker or fail2ban from the panel.
 - Limits against floods, form spam and scanners. fail2ban for SSH and the panel.
 - Team members as admin, deployer or viewer, for the whole server or some projects.
 
@@ -99,7 +101,7 @@ What to know before you trust it with something important:
 
 ## Not tested yet
 
-These work against stand-ins or are only covered by automated tests: Cloudflare's API, the GitHub App, S3 at a real provider, sending email, arm64, and every system other than Ubuntu 26.04.
+These work against stand-ins or are only covered by automated tests: following a renamed GitHub account, messages to Discord, Slack, Telegram and email, S3 at a real provider, arm64, and every system other than Ubuntu 26.04.
 
 ## Development
 

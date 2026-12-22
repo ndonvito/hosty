@@ -8,7 +8,7 @@
   };
 </script>
 
-<span class="inline-flex items-center gap-1.5 rounded-full border px-2 py-px text-xs font-medium whitespace-nowrap {color[kind]}">
+<span class="inline-flex w-fit max-w-full flex-none items-center gap-1.5 rounded-full border px-2 py-px text-xs font-medium {color[kind]}">
   <span class="size-1.5 flex-none rounded-full bg-current {kind === 'warn' ? 'motion-safe:animate-pulse' : ''}"></span>
   {text}
 </span>

@@ -71,7 +71,7 @@
   <Page title="This app does not exist"><p><a class="link" href="/">Go to your apps</a></p></Page>
 {:else if d}
   {const [title, sub] = $derived(titles[tab] ?? [d.app.name, d.app.source_kind === 'git' ? `${repoName(d.app.repo_url)} (${d.app.branch})` : d.app.source_kind === 'compose' ? 'Compose file' : d.app.image])}
-  <Page {title} {sub} crumbs={[{ name: d.project, href: '/' }, ...(titles[tab] ? [{ name: d.app.name, href: `/apps/${id}` }] : [])]}>
+  <Page {title} {sub} crumbs={[{ name: d.project, href: `/projects/${d.app.project_id}` }, ...(titles[tab] ? [{ name: d.app.name, href: `/apps/${id}` }] : [])]}>
     {#snippet bar()}
       <Status {...health({ up: d!.up, desired: d!.app.desired, deployed: !!d!.app.container_id }, busy ? 'running' : d!.deployments[0]?.status)} />
       <div class="flex gap-2 sm:ml-auto">
@@ -86,7 +86,7 @@
       </div>
     {/snippet}
     {#if tab === 'logs'}
-      <Frame title="Output">
+      <Frame title="Output" flush={!!d.app.container_id}>
         {#if d.app.container_id}
           {#key d.app.container_id}<Log path="/apps/{id}/logs" live />{/key}
         {:else}<p class="text-dim">Logs appear here after the first successful deployment.</p>{/if}
@@ -95,7 +95,7 @@
     {:else if tab === 'monitoring'}<History path="/apps/{id}/history" memory={d.app.mem_limit_mb ? d.app.mem_limit_mb * 1048576 : undefined} />
     {:else if tab === 'crons'}<Crons {id} />
     {:else if tab === 'terminal'}
-      <Frame title="Shell">
+      <Frame title="Shell" flush={!!d.app.container_id && d.app.desired === 'running'}>
         {#if d.app.container_id && d.app.desired === 'running'}{#key d.app.container_id}<Terminal path="/apps/{id}/terminal" />{/key}
         {:else}<p class="text-dim">The app has to run first.</p>{/if}
       </Frame>

@@ -8,6 +8,8 @@ class Shared {
   app = $state<{ name: string; project: string; compose?: boolean } | null>(null);
   /** Whether the menu is open on small screens. */
   menu = $state(false);
+  /** Whether the sidebar shows only its icons. */
+  narrow = $state(localStorage.getItem('sidebar') === 'narrow');
   toast = $state<{ text: string; bad: boolean } | null>(null);
 }
 export const shared = new Shared();
@@ -26,6 +28,11 @@ export const can = {
     return can.deploy && can.whole;
   },
 };
+
+export function setNarrow(on: boolean) {
+  shared.narrow = on;
+  localStorage.setItem('sidebar', on ? 'narrow' : 'wide');
+}
 
 export type Theme = 'light dark' | 'light' | 'dark';
 export function theme(): Theme {

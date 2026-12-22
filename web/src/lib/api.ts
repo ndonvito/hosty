@@ -29,7 +29,11 @@ export interface Detail { app: App; up: boolean; volumes: Volume[]; domains: Dom
 export interface Metrics { cores: number; cpu: [number, number] | null; memory: [number, number] | null; disk: [number, number] | null; uptime: number | null }
 /** Network is (received, sent). */
 export interface Usage { cpu_usec: number | null; memory: number | null; network: [number, number] | null }
+/** One thing that runs on the server. CPU is a running total. */
+export interface Consumer { kind: 'app' | 'database' | 'container' | 'service' | 'build'; id: string; name: string; project: string; cpu_usec: number; memory: number }
+export interface Consumers { at: number; cores: number; cpu_usec: number | null; memory: [number, number] | null; items: Consumer[] }
 export interface GitSource { id: string; kind: 'github_app' | 'token'; name: string; host: string }
+export interface Channel { id: string; kind: string; name: string; events: string[]; projects: string[] | null }
 export interface Repo { name: string; url: string; private: boolean; default_branch: string }
 export interface Dns { ok: boolean; cloudflare: boolean; found: string[]; expected: string; ssl_mode?: string | null; proxied?: boolean | null }
 
@@ -81,9 +85,11 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
 }
 export const get = <T>(path: string) => api<T>('GET', path);
 
-/** Follows a log. Calls `end` once when the server says it is complete. */
-export function follow(path: string, line: (text: string) => void, end: () => void): () => void {
+/** Follows a log. Calls `start` when it begins, and `end` once when the server says it is complete. */
+export function follow(path: string, start: () => void, line: (text: string) => void, end: () => void): () => void {
   const es = new EventSource('/api' + path);
+  // The browser connects again by itself, and then the log comes from its beginning.
+  es.onopen = start;
   es.onmessage = (e) => line(e.data);
   es.addEventListener('end', () => {
     es.close();

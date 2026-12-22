@@ -20,6 +20,7 @@ mod previews;
 mod proxy;
 mod s3;
 mod scheduler;
+mod services;
 mod shield;
 mod stats;
 mod upgrade;
@@ -62,6 +63,7 @@ pub struct Ctx {
     /// One permit for each open connection.
     pub connections: Arc<tokio::sync::Semaphore>,
     pub stopping: CancellationToken,
+    pub started: std::time::Instant,
     pub route_turn: tokio::sync::Mutex<()>,
     pub deploy_wake: Notify,
     pub cert_wake: Notify,
@@ -105,6 +107,7 @@ impl Ctx {
             backup_slot: tokio::sync::Semaphore::new(1),
             connections: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             stopping: CancellationToken::new(),
+            started: std::time::Instant::now(),
             route_turn: Default::default(),
             deploy_wake: Notify::new(),
             cert_wake: Notify::new(),

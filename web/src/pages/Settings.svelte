@@ -4,6 +4,7 @@
   import Frame from '../lib/Frame.svelte';
   import Page from '../lib/Page.svelte';
   import { attempt, can, setTheme, shared, theme, type Theme } from '../lib/state.svelte';
+  import Services from '../lib/Services.svelte';
   import Status from '../lib/Status.svelte';
 
   let { tab }: { tab: string } = $props();
@@ -75,7 +76,7 @@
   </ul>
   </Frame>
   {#if can.admin}
-    <p class="hint max-w-prose">Connecting GitHub creates a private GitHub App on your account that can only read the repositories you choose.</p>
+    <p class="hint max-w-prose">Connecting GitHub creates a private GitHub App on your account that can only read the repositories you choose. It keeps working when the account or a repository gets another name.</p>
   {/if}
 </Page>
 {:else if tab === 'cloudflare'}
@@ -103,7 +104,7 @@
 {:else if tab === 'account'}
 <Page title="Account" sub={shared.user?.email}>
   <Frame title="Appearance">
-    <fieldset class="grid gap-3 sm:grid-cols-3">
+    <fieldset class="flex flex-wrap gap-2">
       <legend class="sr-only">Appearance</legend>
       {#each looks as [value, name] (value)}<label class="choice"><input type="radio" {value} bind:group={look} onchange={() => setTheme(look)} /> {name}</label>{/each}
     </fieldset>
@@ -144,6 +145,7 @@
   </dl>
   </Frame>
   {#if can.admin}
+    <Services />
     <Frame title="Panel address">
     <form class="flex max-w-xl flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/server', { panel_domain: domain }); await loadServer(); }, 'Saved'); }}>
       <div class="field">

@@ -10,7 +10,7 @@
   let { d, load }: { d: Detail; load: () => Promise<void> } = $props();
   let opened = $state<string | null>(null);
   // Follow a deployment that is under way without being asked.
-  const active = $derived(d.deployments.find((x) => x.status === 'running')?.id);
+  const active = $derived((d.deployments.find((x) => x.status === 'running') ?? d.deployments.find((x) => x.status === 'queued'))?.id);
   $effect(() => {
     if (active) opened = active;
   });
@@ -25,8 +25,8 @@
   <ul class="rows">
     {#each d.deployments as x (x.id)}
       <li class="px-4 py-3.5">
-        <div class="grid items-center gap-x-4 gap-y-2 sm:grid-cols-[1fr_auto_auto]">
-          <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div class="min-w-0 flex-1 basis-60">
             <p class="truncate font-medium">{x.commit_msg || reason(x)}</p>
             <p class="text-[0.8125rem] text-dim">
               {[x.commit_msg && reason(x), x.commit_sha && x.commit_sha.slice(0, 7), ago(x.created_at), took(x)].filter(Boolean).join(' · ')}
@@ -45,13 +45,13 @@
           </div>
         </div>
         {#if x.error}
-          <div class="note mt-3">
+          <div class="strip">
             <p class="font-medium wrap-anywhere text-bad">{x.error}</p>
             {#if x.hint}<p class="mt-1">{x.hint}</p>{/if}
           </div>
         {/if}
         {#if opened === x.id && x.status !== 'queued'}
-          <div class="mt-3"><Log path="/deployments/{x.id}/log" onend={load} /></div>
+          <div class="strip p-0"><Log path="/deployments/{x.id}/log" onend={load} /></div>
         {/if}
       </li>
     {:else}<li class="px-4 py-3.5 text-dim">No deployments yet.</li>{/each}

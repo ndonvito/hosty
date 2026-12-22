@@ -2,8 +2,8 @@
 use super::*;
 use crate::{
     cloudflare,
-    notify::{self, Event},
-    scheduler, stats, upgrade,
+    notify::{self, Event, Message},
+    scheduler, services, stats, upgrade,
 };
 use axum::{
     Extension,
@@ -20,13 +20,16 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/upgrade/restore/{id}", post(restore))
         .route("/api/master-key", post(master_key))
         .route("/api/clean", post(clean))
+        .route("/api/consumers", get(consumers))
+        .route("/api/services", get(service_list))
+        .route("/api/services/{id}", post(service_restart))
         .route("/api/analytics", get(analytics))
         .route("/api/history", get(server_history))
         .route("/api/apps/{id}/analytics", get(app_analytics))
         .route("/api/apps/{id}/history", get(app_history))
         .route("/api/databases/{id}/history", get(database_history))
         .route("/api/channels", get(channels).post(channel_add))
-        .route("/api/channels/{id}", delete(channel_remove).post(channel_test).put(channel_events))
+        .route("/api/channels/{id}", delete(channel_remove).post(channel_test).put(channel_change))
         .route("/api/cloudflare", get(cf_get).put(cf_put).delete(cf_remove))
         .route("/api/cloudflare/zones", get(cf_zones))
 }
@@ -39,6 +42,29 @@ async fn health(State(ctx): Cx, Extension(v): Extension<Visitor>) -> Out {
     let wanted: i64 = ctx.db.read(|c| Ok(c.query_row("SELECT count(*) FROM apps WHERE desired='running' AND container_id IS NOT NULL", [], |r| r.get(0))?)).await?;
     let up = ctx.pids().len();
     Ok(Json(json!({"version": upgrade::VERSION, "apps_up": up, "apps_wanted": wanted})))
+}
+
+// --- Services ---
+
+async fn consumers(State(ctx): Cx, Viewer(u): Viewer) -> Out {
+    whole(&u)?;
+    Ok(Json(json!(services::consumers(&ctx).await?)))
+}
+async fn service_list(State(ctx): Cx, _: Admin) -> Out {
+    let boot = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id").await.unwrap_or_default();
+    Ok(Json(json!({
+        "services": services::list().await,
+        "boot": boot.trim(),
+        "uptime": crate::monitor::server(&ctx.cfg.data_dir).uptime,
+        "busy": services::busy(&ctx).await?,
+        "keeps_apps": ctx.docker.keeps_containers().await,
+    })))
+}
+async fn service_restart(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(id): Path<String>) -> Out {
+    services::restart(&ctx, &id).await?;
+    services::announce(&ctx, &id, &u.email);
+    audit(&ctx, &u, &v, "restarted", &id).await?;
+    ok()
 }
 
 // --- Upgrades ---
@@ -131,45 +157,93 @@ async fn channels(State(ctx): Cx, _: Admin) -> Out {
     let v = ctx
         .db
         .read(|c| {
-            db::rows(c, "SELECT id,kind,name,events FROM channels ORDER BY created_at", [], |r| {
-                let events: String = r.get(3)?;
-                Ok(json!({"id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "events": events.split(',').collect::<Vec<_>>()}))
-            })
+            db::rows(
+                c,
+                "SELECT id,kind,name,events,all_projects,(SELECT json_group_array(project_id) FROM channel_projects WHERE channel_id=channels.id) FROM channels ORDER BY created_at",
+                [],
+                |r| {
+                    let (events, projects): (String, String) = (r.get(3)?, r.get(5)?);
+                    let projects = (!r.get::<_, bool>(4)?).then(|| serde_json::from_str::<Value>(&projects).unwrap_or_default());
+                    Ok(json!({"id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+                        "events": events.split(',').collect::<Vec<_>>(), "projects": projects}))
+                },
+            )
         })
         .await?;
     Ok(Json(json!(v)))
 }
+/// What a channel hears about.
+#[derive(Deserialize)]
+struct Scope {
+    name: String,
+    events: Vec<String>,
+    /// Ids, or null for all projects and the server itself.
+    projects: Option<Vec<String>>,
+}
+impl Scope {
+    fn check(&self) -> Result<(String, String)> {
+        ensure!(self.events.iter().all(|e| Event::ALL.contains(&e.as_str())), "unknown event");
+        let mut events = self.events.clone();
+        if let Some(p) = &self.projects {
+            ensure!(!p.is_empty(), "choose at least one project");
+            events.retain(|e| !Event::SERVER.contains(&e.as_str()));
+        }
+        ensure!(!events.is_empty(), "choose at least one event");
+        Ok((settings::check_name(&self.name)?, events.join(",")))
+    }
+}
+fn set_scope(c: &rusqlite::Connection, id: &str, projects: Option<&[String]>) -> Result<()> {
+    c.execute("UPDATE channels SET all_projects=? WHERE id=?", params![projects.is_none(), id])?;
+    c.execute("DELETE FROM channel_projects WHERE channel_id=?", [id])?;
+    let mut n = 0;
+    for p in projects.unwrap_or_default() {
+        n += c.execute("INSERT OR IGNORE INTO channel_projects SELECT ?,id FROM projects WHERE id=?", [id, p])?;
+    }
+    ensure!(projects.is_none() || n > 0, "the project no longer exists");
+    Ok(())
+}
 #[derive(Deserialize)]
 struct NewChannel {
     kind: String,
-    name: String,
-    events: Vec<String>,
+    #[serde(flatten)]
+    scope: Scope,
     #[serde(flatten)]
     target: notify::Target,
 }
-fn check_events(e: &[String]) -> Result<String> {
-    ensure!(!e.is_empty() && e.iter().all(|e| Event::ALL.contains(&e.as_str())), "choose at least one event");
-    Ok(e.join(","))
-}
 async fn channel_add(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(b): Json<NewChannel>) -> Out {
-    let name = settings::check_name(&b.name)?;
-    let events = check_events(&b.events)?;
+    let (name, events) = b.scope.check()?;
     notify::check(&b.kind, &b.target)?;
-    notify::deliver(&ctx, &b.kind, &b.target, "test", "hosty is connected", "Messages from your server will arrive here.").await.context("the test message could not be sent")?;
+    let hello = Message::test("hosty is connected", "Messages from your server will arrive here.");
+    notify::deliver(&ctx, &b.kind, &b.target, &hello, false).await.context("the test message could not be sent")?;
     let id = crypto::id();
     let data = ctx.crypto.encrypt(&format!("channel:{id}"), &serde_json::to_string(&b.target).context("invalid channel")?);
     let n = name.clone();
-    ctx.db.write(move |c| Ok(c.execute("INSERT INTO channels VALUES (?,?,?,?,?,?)", params![id, b.kind, n, data, events, now()])?)).await?;
+    ctx.db
+        .write(move |c| {
+            c.execute("INSERT INTO channels(id,kind,name,data,events,created_at) VALUES (?,?,?,?,?,?)", params![id, b.kind, n, data, events, now()])?;
+            set_scope(c, &id, b.scope.projects.as_deref())
+        })
+        .await?;
     audit(&ctx, &u, &v, "added notifications", &name).await?;
     ok()
 }
-#[derive(Deserialize)]
-struct Events {
-    events: Vec<String>,
-}
-async fn channel_events(State(ctx): Cx, _: Admin, Path(id): Path<String>, Json(b): Json<Events>) -> Out {
-    let events = check_events(&b.events)?;
-    ctx.db.write(move |c| Ok(c.execute("UPDATE channels SET events=? WHERE id=?", params![events, id])?)).await?;
+async fn channel_change(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<Scope>) -> Out {
+    let (name, events) = b.check()?;
+    let n = name.clone();
+    let found = ctx
+        .db
+        .write(move |c| {
+            if c.execute("UPDATE channels SET name=?,events=? WHERE id=?", params![n, events, id])? == 0 {
+                return Ok(false);
+            }
+            set_scope(c, &id, b.projects.as_deref())?;
+            Ok(true)
+        })
+        .await?;
+    if !found {
+        return Err(not_found());
+    }
+    audit(&ctx, &u, &v, "changed notifications", &name).await?;
     ok()
 }
 async fn channel_test(State(ctx): Cx, _: Admin, Path(id): Path<String>) -> Out {
@@ -177,7 +251,7 @@ async fn channel_test(State(ctx): Cx, _: Admin, Path(id): Path<String>) -> Out {
     let row: Option<(String, String)> = ctx.db.read(move |c| Ok(c.query_row("SELECT kind,data FROM channels WHERE id=?", [i], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)).await?;
     let (kind, data) = row.ok_or_else(not_found)?;
     let t: notify::Target = serde_json::from_str(&ctx.crypto.decrypt(&format!("channel:{id}"), &data)?).context("the stored channel is damaged")?;
-    notify::deliver(&ctx, &kind, &t, "test", "This is a test", "Messages from your server arrive here.").await?;
+    notify::deliver(&ctx, &kind, &t, &Message::test("This is a test", "Messages from your server arrive here."), false).await?;
     ok()
 }
 async fn channel_remove(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(id): Path<String>) -> Out {

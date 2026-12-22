@@ -128,7 +128,7 @@ pub async fn create_point() -> Result<()> {
     ensure!(o.status.success(), "cannot save a restore point: {}", String::from_utf8_lossy(&o.stderr).trim());
     Ok(())
 }
-async fn busy() -> bool {
+pub async fn busy() -> bool {
     Command::new("systemctl").args(["is-active", "-q", "hosty-upgrade.service"]).status().await.is_ok_and(|s| s.success())
 }
 /// systemd runs the script on its own, so stopping hosty does not stop it.

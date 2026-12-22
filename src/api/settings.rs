@@ -230,8 +230,8 @@ struct Branches {
 async fn branches(State(ctx): Cx, Deployer(u): Deployer, Json(b): Json<Branches>) -> Out {
     whole(&u)?;
     let url = git::check_url(&b.url)?;
-    let login = git::login(&ctx, b.source_id.as_deref(), &url).await?;
-    Ok(Json(json!(git::branches(&url, login.as_ref()).await?)))
+    let p = git::locate(&ctx, b.source_id.as_deref(), &url, None).await?;
+    Ok(Json(json!(git::branches(&p.url, p.login.as_ref()).await?)))
 }
 
 /// The browser posts this description to GitHub, which creates the app and

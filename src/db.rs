@@ -6,7 +6,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), include_str!("../migrations/002_core.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"),
+    include_str!("../migrations/002_core.sql"),
+    include_str!("../migrations/003_scopes.sql"),
+];
 
 /// One writer connection and two readers. SQLite in WAL mode lets readers work
 /// while a write is in progress.
@@ -154,5 +158,20 @@ mod tests {
         assert_eq!(db.setting("a").await.unwrap().as_deref(), Some("1"));
         drop(db);
         Db::open(&p).unwrap();
+    }
+    #[test]
+    fn older_channels_keep_what_they_had() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t.db");
+        let c = Connection::open(&p).unwrap();
+        for m in &MIGRATIONS[..2] {
+            c.execute_batch(m).unwrap();
+        }
+        c.execute_batch("INSERT INTO channels VALUES ('a','discord','A','x','down,server',1),('b','discord','B','x','down',1); PRAGMA user_version=2;").unwrap();
+        drop(c);
+        Db::open(&p).unwrap();
+        let c = Connection::open(&p).unwrap();
+        let v = rows(&c, "SELECT events,all_projects FROM channels ORDER BY id", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).unwrap();
+        assert_eq!(v, [("down,server,certificate".into(), true), ("down".into(), true)]);
     }
 }

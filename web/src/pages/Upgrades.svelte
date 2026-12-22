@@ -39,8 +39,9 @@
 </script>
 
 <Page title="Upgrades" sub="Your sites stay online while hosty is upgraded.">
-  <Frame title="Version">
-    <div class="flex flex-wrap items-center justify-between gap-4">
+  <Frame title="Version" flush>
+    <div class="rows">
+    <div class="flex flex-wrap items-center justify-between gap-4 p-4">
       <div><p class="text-lg font-semibold">hosty {s?.version ?? shared.version}</p>
         <p class="text-dim" role="status">{found ? (found.newer ? `Version ${found.latest} is available.` : 'This is the newest version.') : 'Hosty never upgrades without asking.'}</p></div>
       {#if found?.newer}<button class="btn btn-main" disabled={busy} onclick={() => up.open()}>Upgrade to {found.latest}</button>
@@ -48,12 +49,13 @@
     </div>
     {#if s?.last}
       {const l = $derived(looks[s.last.state] ?? ['dim', s.last.state])}
-      <div class="note mt-5">
+      <div class="px-4 py-3.5">
         <p class="flex flex-wrap items-center gap-3"><Status kind={l[0]} text={l[1]} /> <span class="text-[0.8125rem] text-dim">{ago(s.last.at)}</span></p>
         <p class="mt-2 wrap-anywhere">{s.last.message}</p>
         {#if away}<p class="hint mt-2">Hosty is restarting. This page continues by itself.</p>{/if}
       </div>
     {/if}
+    </div>
   </Frame>
   <Frame title="Restore points" sub="Saved before every upgrade: the program, its database and its settings. The last few are kept." flush>
     {#snippet actions()}<button class="btn" disabled={saving || busy} onclick={async () => { saving = true; await attempt(async () => { await api('POST', '/upgrade/points'); await load(); }, 'Restore point saved'); saving = false; }}>Save one now</button>{/snippet}

@@ -18,6 +18,7 @@
   import Upgrades from './pages/Upgrades.svelte';
   import Sidebar from './lib/Sidebar.svelte';
   import Page from './lib/Page.svelte';
+  import Projects from './pages/Projects.svelte';
   import Protection from './pages/Protection.svelte';
   import Settings from './pages/Settings.svelte';
 
@@ -59,10 +60,12 @@
     [
       ...(all?.apps ?? []).map((a) => ({ name: a.name, note: a.host ?? '', href: `/apps/${a.id}` })),
       ...(all?.databases ?? []).map((d) => ({ name: d.name, note: 'Database', href: `/databases/${d.id}` })),
+      ...(all?.projects ?? []).map((p) => ({ name: p.name, note: 'Project', href: `/projects/${p.id}` })),
+      { name: 'Projects', note: '', href: '/projects' },
       ...(can.create ? [{ name: 'New app', note: '', href: '/new' }, { name: 'Ready-made apps', note: 'WordPress, n8n, Umami and more', href: '/templates' }, { name: 'New database', note: '', href: '/new-database' }] : []),
       { name: 'Analytics', note: 'Visitors of all sites', href: '/analytics' },
-      ...(can.whole ? [{ name: 'Monitoring', note: 'CPU, memory and disk', href: '/monitoring' }, { name: 'Protection', note: 'Blocked visitors', href: '/protection' }, { name: 'Server settings', note: '', href: '/settings' }, { name: 'Git connections', note: 'GitHub, GitLab', href: '/settings/git' }] : []),
-      ...(can.admin ? [{ name: 'Backups', note: 'S3 storage and hosty itself', href: '/backups' }, { name: 'Upgrades', note: 'Restore points', href: '/settings/upgrades' }, { name: 'Cloudflare', note: 'DNS', href: '/settings/cloudflare' }, { name: 'Notifications', note: '', href: '/settings/notifications' }, { name: 'Team', note: 'Invite people', href: '/settings/team' }, { name: 'Activity', note: 'Who did what', href: '/settings/activity' }] : []),
+      ...(can.whole ? [{ name: 'Monitoring', note: 'What uses CPU, memory and disk', href: '/monitoring' }, { name: 'Protection', note: 'Blocked visitors', href: '/protection' }, { name: 'Server settings', note: 'Restart the server, hosty or Docker', href: '/settings' }, { name: 'Git connections', note: 'GitHub, GitLab', href: '/settings/git' }] : []),
+      ...(can.admin ? [{ name: 'Backups', note: 'S3 storage and hosty itself', href: '/backups' }, { name: 'Upgrades', note: 'Restore points', href: '/settings/upgrades' }, { name: 'Cloudflare', note: 'DNS', href: '/settings/cloudflare' }, { name: 'Notifications', note: 'Discord, Slack, email and more', href: '/settings/notifications' }, { name: 'Team', note: 'Invite people', href: '/settings/team' }, { name: 'Activity', note: 'Who did what', href: '/settings/activity' }] : []),
       { name: 'Account', note: 'Password and two-factor login', href: '/settings/account' },
     ].filter((p) => (p.name + p.note).toLowerCase().includes(query.toLowerCase())),
   );
@@ -92,10 +95,11 @@
 {:else if ready && !shared.user}
   <Auth {setup} ondone={load} />
 {:else if ready}
-  <div class="lg:grid lg:grid-cols-[16rem_minmax(0,1fr)]">
-    <aside class="sticky top-0 hidden h-dvh border-r border-line lg:block"><Sidebar {find} /></aside>
+  <div class="lg:grid {shared.narrow ? 'lg:grid-cols-[3.75rem_minmax(0,1fr)]' : 'lg:grid-cols-[16rem_minmax(0,1fr)]'}">
+    <aside class="sticky top-0 z-20 hidden h-dvh overflow-hidden border-r border-line lg:block"><Sidebar {find} narrow={shared.narrow} fold /></aside>
     <div class="min-w-0">
       {#if parts.length === 0}<Home />
+      {:else if parts[0] === 'projects'}{#key parts[1]}<Projects id={parts[1] ?? ''} />{/key}
       {:else if parts[0] === 'new'}<NewApp into={parts[1] ?? ''} />
       {:else if parts[0] === 'apps' && parts[1]}
         {#key parts[1]}<AppPage id={parts[1]} tab={parts[2] ?? ''} />{/key}

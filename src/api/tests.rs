@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     config::Config,
     deploy,
-    docker::{Engine, Managed, RunSpec, Status, Terminal},
+    docker::{Engine, Managed, Owner, RunSpec, Running, Status, Terminal},
     proxy::{self, Entry},
 };
 use anyhow::bail;
@@ -116,6 +116,14 @@ impl Engine for Fake {
         let c = self.containers.lock().unwrap();
         Ok(c.iter().filter(|(_, c)| !c.spec.database.is_empty()).map(|(id, c)| Managed { id: id.clone(), app: c.spec.database.clone(), name: c.spec.name.clone(), running: c.running }).collect())
     }
+    async fn keeps_containers(&self) -> bool {
+        true
+    }
+    async fn running(&self) -> Result<Vec<Running>> {
+        let c = self.containers.lock().unwrap();
+        let owner = |s: &RunSpec| if s.database.is_empty() { Owner::App(s.app.clone()) } else { Owner::Database(s.database.clone()) };
+        Ok(c.iter().filter(|(_, c)| c.running).map(|(id, c)| Running { id: id.clone(), name: c.spec.name.clone(), owner: owner(&c.spec) }).collect())
+    }
     async fn pause(&self, id: &str) -> Result<()> {
         self.note(format!("pause {id}"));
         Ok(())
@@ -171,6 +179,9 @@ struct Server {
 }
 impl Server {
     async fn bare() -> Self {
+        Self::with("http://127.0.0.1:1").await
+    }
+    async fn with(github: &str) -> Self {
         _ = crate::tls_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let any = "127.0.0.1:0".parse().unwrap();
@@ -184,6 +195,7 @@ impl Server {
             acme_directory: "http://127.0.0.1:1/".into(),
             acme_ca: None,
             cloudflare_api: "http://127.0.0.1:1".into(),
+            github_api: github.into(),
             releases: "http://127.0.0.1:1".into(),
         };
         let docker = Arc::new(Fake::default());
@@ -204,7 +216,10 @@ impl Server {
         }
     }
     async fn new() -> Self {
-        let s = Self::bare().await;
+        Self::bare().await.ready().await
+    }
+    async fn ready(self) -> Self {
+        let s = self;
         let token = std::fs::read_to_string(s.ctx.cfg.setup_token_path()).unwrap();
         let (st, _) = s.call("POST", "/api/setup", json!({"token": token, "email": "me@example.com", "password": "correct horse"})).await;
         assert_eq!(st, 200);
@@ -292,7 +307,7 @@ async fn setup_login_and_access_rules() {
     // A viewer may look, but not change anything or read variables.
     s.ctx.db.write(|c| Ok(c.execute("UPDATE users SET role='viewer'", [])?)).await.unwrap();
     s.ok("GET", "/api/overview", json!({})).await;
-    for (m, p) in [("POST", "/api/apps"), ("GET", "/api/apps/x/env"), ("PUT", "/api/shield"), ("PUT", "/api/server"), ("DELETE", "/api/apps/x"), ("POST", "/api/apps/x/actions/deploy")] {
+    for (m, p) in [("POST", "/api/apps"), ("GET", "/api/apps/x/env"), ("PUT", "/api/shield"), ("PUT", "/api/server"), ("DELETE", "/api/apps/x"), ("GET", "/api/services"), ("POST", "/api/services/server"), ("POST", "/api/apps/x/actions/deploy")] {
         assert_eq!(s.call(m, p, json!({"project_id":"","name":"","panel_domain":""})).await.0, 403, "{m} {p}");
     }
     // Guessing is slowed down.
@@ -718,6 +733,172 @@ async fn visits_are_counted_and_jobs_run() {
     assert_eq!(s.call("DELETE", &format!("/api/apps/{other}/crons/{id}"), json!({})).await.0, 404);
 }
 
+/// GitHub's API for one repository of an account that was renamed from
+/// "old" to "new". The App can reach repository 7, and nothing else.
+async fn renamed_github() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let b = base.clone();
+    let app = Router::new().fallback(move |req: axum::extract::Request| {
+        let b = b.clone();
+        async move {
+            let path = req.uri().path().to_lowercase();
+            let who = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+            let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let repo = json!({"id": 7, "full_name": "new/site"});
+            let answer = |s: u16, v: Value| (StatusCode::from_u16(s).unwrap(), Json(v)).into_response();
+            match (path.as_str(), who.as_str()) {
+                ("/app", "Bearer jwt") => answer(200, json!({"slug": "hosty-x", "owner": {"login": "new"}})),
+                ("/app/installations", "Bearer jwt") => answer(200, json!([{"id": 1}, {"id": 2}])),
+                // The first installation has no access to the repository.
+                ("/app/installations/1/access_tokens" | "/app/installations/2/access_tokens", "Bearer jwt") => {
+                    let ok = body.is_null() || body["repository_ids"] == json!([7]) && path.contains("/2/");
+                    if ok { answer(201, json!({"token": "secret"})) } else { answer(422, json!({"message": "no access"})) }
+                }
+                ("/repos/old/site", "Bearer secret" | "") => (StatusCode::MOVED_PERMANENTLY, [("location", format!("{b}/repositories/7"))]).into_response(),
+                ("/repos/new/site" | "/repositories/7", "Bearer secret" | "") => answer(200, repo),
+                ("/repos/evil/site", _) => (StatusCode::MOVED_PERMANENTLY, [("location", "http://127.0.0.1:1/steal")]).into_response(),
+                _ => answer(404, json!({"message": "Not Found"})),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await });
+    base
+}
+
+#[tokio::test]
+async fn apps_follow_a_renamed_github_account() {
+    let s = Server::with(&renamed_github().await).await.ready().await;
+    // Builds wait, so nothing is downloaded.
+    let _slot = s.ctx.build_slot.acquire().await.unwrap();
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    let github = crate::git::GithubApp { app_id: 1, slug: "hosty-x".into(), pem: String::new(), webhook_secret: "s3cret".into() };
+    let data = s.ctx.crypto.encrypt("git:g1", &serde_json::to_string(&github).unwrap());
+    let a = app.clone();
+    s.ctx
+        .db
+        .write(move |c| {
+            c.execute("INSERT INTO git_sources VALUES ('g1','github_app','old','github.com',?,0)", [data])?;
+            Ok(c.execute("UPDATE apps SET source_kind='git',repo_url='https://github.com/Old/site.git',source_id='g1',branch='main',previews=1 WHERE id=?", [a])?)
+        })
+        .await
+        .unwrap();
+    let hook = async |event: &str, mut b: Value| {
+        use hmac::Mac;
+        b["ref"] = json!("refs/heads/main");
+        let b = b.to_string();
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"s3cret").unwrap();
+        m.update(b.as_bytes());
+        let sig = format!("sha256={}", crypto::hex(&m.finalize().into_bytes()));
+        let r = s.web.post(format!("http://{}/api/hooks/github", s.http)).header("host", "10.1.2.3").header("x-github-event", event).header("x-hub-signature-256", sig).body(b).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        r.json::<Value>().await.unwrap()["deployed"].as_i64()
+    };
+    let push = async |id: i64, name: &str| hook("push", json!({"repository": {"id": id, "full_name": name}})).await;
+    let now = async || {
+        let a = app.clone();
+        s.ctx.db.read(move |c| Ok(c.query_row("SELECT repo_url,repo_id FROM apps WHERE id=?", [a], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?)).await.unwrap()
+    };
+    // The app was made before hosty knew the number, and the account already has its new name.
+    assert_eq!(push(8, "new/other").await, Some(0));
+    assert_eq!(now().await, ("https://github.com/new/site.git".into(), Some(7)), "it was looked up");
+    assert_eq!(push(7, "new/site").await, Some(1));
+    // Renamed again: the number is enough, without asking GitHub.
+    assert_eq!(push(7, "newer/shop").await, Some(1));
+    assert_eq!(now().await.0, "https://github.com/newer/shop.git");
+    // Somebody else took the old name.
+    assert_eq!(push(99, "old/site").await, Some(0));
+    // Pull requests are found in the same way, and the preview gets the new address.
+    let part = json!({"ref": "feature", "repo": {"id": 7, "full_name": "new/site"}});
+    hook("pull_request", json!({"action": "opened", "number": 3, "repository": {"id": 7, "full_name": "new/site"}, "pull_request": {"title": "t", "base": {"ref": "main"}, "head": part}})).await;
+    let p = s.ok("GET", &format!("/api/apps/{app}"), json!({})).await["previews"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(s.ok("GET", &format!("/api/apps/{p}"), json!({})).await["app"]["repo_url"], "https://github.com/new/site.git");
+    // The connection shows the new name too.
+    crate::git::follow_owners(&s.ctx).await.unwrap();
+    assert_eq!(s.ok("GET", "/api/git", json!({})).await[0]["name"], "new");
+    // A deployment asks for the credentials by number, whatever name is stored.
+    let url = |n: &str| crate::git::check_url(&format!("https://github.com/{n}")).unwrap();
+    for (n, id) in [("old/site", None), ("old/site", Some(7)), ("gone/gone", Some(7)), ("new/site.git", Some(5))] {
+        let p = crate::git::locate(&s.ctx, Some("g1"), &url(n), id).await.unwrap();
+        assert!(p.id == Some(7) && p.url.path().starts_with("/new/site") && p.login.is_some(), "{n}");
+    }
+    assert!(crate::git::locate(&s.ctx, Some("g1"), &url("gone/gone"), None).await.is_err());
+    // Without a connection a rename is followed as well, but never to another server.
+    assert_eq!(crate::git::locate(&s.ctx, None, &url("old/site"), None).await.unwrap().url.path(), "/new/site.git");
+    assert_eq!(crate::git::locate(&s.ctx, None, &url("evil/site"), None).await.unwrap().url.path(), "/evil/site");
+    // Another repository starts without a number.
+    s.ok("PATCH", &format!("/api/apps/{app}"), json!({"repo_url": "https://github.com/new/second"})).await;
+    assert_eq!(now().await.1, None);
+}
+
+#[tokio::test]
+async fn browsers_see_the_end_of_a_log() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({})).await;
+    // Followed from the start until it ends by itself.
+    let r = axum::http::Request::get(format!("/api/deployments/{d}/log")).header("cookie", s.cookie.lock().unwrap().clone()).body(Body::empty()).unwrap();
+    let b = axum::body::to_bytes(s.raw(r).await.into_body(), 1 << 20).await.unwrap();
+    assert!(String::from_utf8_lossy(&b).contains("==> Live"), "{b:?}");
+    s.wait(&d).await;
+    for path in [format!("/api/deployments/{d}/log"), format!("/api/apps/{app}/logs")] {
+        let r = axum::http::Request::get(&path).header("cookie", s.cookie.lock().unwrap().clone()).body(Body::empty()).unwrap();
+        let b = axum::body::to_bytes(s.raw(r).await.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&b).ends_with("event: end\ndata: end\n\n"), "{path}: {b:?}");
+    }
+}
+
+#[tokio::test]
+async fn channels_hear_only_about_their_projects() {
+    let s = Server::new().await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let got: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let g = got.clone();
+    tokio::spawn(async move {
+        let app = Router::new().route("/{who}", post(async move |axum::extract::Path(w): axum::extract::Path<String>, Json(v): Json<Value>| g.lock().unwrap().push((w, v))));
+        axum::serve(l, app).await
+    });
+    let first = s.ok("GET", "/api/overview", json!({})).await["projects"][0]["id"].clone();
+    let second = s.ok("POST", "/api/projects", json!({"name": "Shop"})).await["id"].clone();
+    let add = async |who: &str, events: Value, projects: Value| {
+        s.call("POST", "/api/channels", json!({"kind": "webhook", "name": who, "events": events, "projects": projects, "url": format!("{base}/{who}")})).await.0
+    };
+    let events = json!(["deploy_started", "deployed", "deploy_failed", "server", "news"]);
+    assert_eq!(add("all", events.clone(), Value::Null).await, 200);
+    assert_eq!(add("first", events.clone(), json!([first])).await, 200);
+    assert_eq!(add("second", events.clone(), json!([second])).await, 200);
+    assert_eq!(add("both", events.clone(), json!([first, second])).await, 200);
+    assert_eq!(add("none", events.clone(), json!([])).await, 400);
+    assert_eq!(add("gone", events.clone(), json!(["nope"])).await, 400);
+    assert_eq!(add("server", json!(["news"]), json!([first])).await, 400);
+    got.lock().unwrap().clear();
+    let heard = async || {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut v: Vec<_> = got.lock().unwrap().drain(..).map(|(w, v)| format!("{w} {}", v["event"].as_str().unwrap())).collect();
+        v.sort();
+        v
+    };
+    let (_, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    assert_eq!(heard().await, ["all deploy_started", "all deployed", "both deploy_started", "both deployed", "first deploy_started", "first deployed"]);
+    use crate::notify::{About, Event, Level};
+    crate::notify::send(&s.ctx, Event::Server, Level::Bad, About::Server, "Disk", "");
+    // Something that is gone does not end up with the wrong people.
+    crate::notify::send(&s.ctx, Event::DeployFailed, Level::Bad, About::App("gone".into()), "Gone", "");
+    assert_eq!(heard().await, ["all deploy_failed", "all server"]);
+    let list = s.ok("GET", "/api/channels", json!({})).await;
+    assert_eq!((&list[0]["projects"], &list[1]["projects"], &list[1]["events"]), (&Value::Null, &json!([first]), &json!(["deploy_started", "deployed", "deploy_failed"])));
+    // Moved to the other project, then left without any.
+    let id = list[1]["id"].as_str().unwrap();
+    s.ok("PUT", &format!("/api/channels/{id}"), json!({"name": "Mine", "events": ["deployed"], "projects": [second]})).await;
+    s.ok("DELETE", &format!("/api/projects/{}", second.as_str().unwrap()), json!({})).await;
+    let c = s.ok("GET", "/api/channels", json!({})).await[1].clone();
+    assert_eq!((&c["name"], &c["projects"], &c["events"]), (&json!("Mine"), &json!([]), &json!(["deployed"])), "it does not hear about everything now");
+    assert_eq!(s.call("PUT", "/api/channels/nope", json!({"name": "x", "events": ["deployed"], "projects": null})).await.0, 404);
+}
+
 #[tokio::test]
 async fn messages_arrive_and_secrets_stay_out() {
     let s = Server::new().await;
@@ -729,7 +910,7 @@ async fn messages_arrive_and_secrets_stay_out() {
         let app = Router::new().route("/hook-secret", post(async move |Json(v): Json<Value>| g.lock().unwrap().push(v)));
         axum::serve(l, app).await
     });
-    let channel = |url: &str| json!({"kind": "webhook", "name": "Mine", "events": ["deploy_failed"], "url": url});
+    let channel = |url: &str| json!({"kind": "webhook", "name": "Mine", "events": ["deploy_failed"], "projects": null, "url": url});
     let (st, e) = s.call("POST", "/api/channels", channel("http://127.0.0.1:1/hook-secret")).await;
     assert!(st == 400 && !e.to_string().contains("hook-secret"), "{e}");
     s.ok("POST", "/api/channels", channel(&url)).await;
@@ -743,6 +924,26 @@ async fn messages_arrive_and_secrets_stay_out() {
     assert_eq!(events, ["test", "deploy_failed"]);
     let stored: String = s.ctx.db.read(|c| Ok(c.query_row("SELECT data FROM channels", [], |r| r.get(0))?)).await.unwrap();
     assert!(!stored.contains("hook-secret") && !s.ok("GET", "/api/channels", json!({})).await.to_string().contains("hook-secret"));
+}
+
+#[tokio::test]
+async fn shows_what_uses_the_server_and_restarts_only_when_safe() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    let c = s.ok("GET", "/api/consumers", json!({})).await;
+    assert!(c["cores"].as_u64().unwrap() > 0 && c["items"].is_array(), "{c}");
+    // Without control groups there is nothing to measure.
+    #[cfg(target_os = "linux")]
+    assert!(c["items"].as_array().unwrap().iter().all(|i| i["id"] != "" && i["memory"].is_u64()), "{c}");
+    assert_eq!(s.ok("GET", "/api/services", json!({})).await["busy"]["restoring"], false);
+    let (st, e) = s.call("POST", "/api/services/ssh", json!({})).await;
+    assert!(st == 400 && e.to_string().contains("nothing with this name"), "{e}");
+    s.ctx.restores().insert(app, ("running", String::new(), 0));
+    for id in ["server", "hosty", "docker"] {
+        let (st, e) = s.call("POST", &format!("/api/services/{id}"), json!({})).await;
+        assert!(st == 400 && e.to_string().contains("being restored"), "{id}: {e}");
+    }
 }
 
 #[tokio::test]

@@ -355,6 +355,8 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     let (name, previews_on) = (a.name.clone(), a.previews);
     ctx.db
         .write(move |c| {
+            // Another repository: its number is not known yet.
+            c.execute("UPDATE apps SET repo_id=NULL WHERE id=? AND (repo_url<>? OR source_id IS NOT ?)", params![a.id, a.repo_url, a.source_id])?;
             c.execute(
                 "UPDATE apps SET name=?,repo_url=?,source_id=?,branch=?,image=?,build_type=?,root_dir=?,dockerfile=?,static_dir=?,build_cmd=?,
                  start_cmd=?,port=?,health_path=?,health_timeout=?,auto_deploy=?,watch_paths=?,cpu_limit=?,mem_limit_mb=?,shield=?,strategy=?,compose=?,service=?,previews=? WHERE id=?",
@@ -647,6 +649,10 @@ async fn domain_remove(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Exte
 type Events = Sse<KeepAliveStream>;
 type KeepAliveStream = std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 /// Ends when hosty stops, so an open page does not hold up a restart.
+/// Browsers ignore an event without data, and would connect again and again.
+pub fn the_end() -> Event {
+    Event::default().event("end").data("end")
+}
 pub fn sse<S: Stream<Item = Event> + Send + 'static>(ctx: &Arc<Ctx>, s: S) -> impl IntoResponse + use<S> {
     let s: KeepAliveStream = Box::pin(s.take_until(ctx.stopping.clone().cancelled_owned()).map(Ok));
     let e: Events = Sse::new(s);
@@ -656,9 +662,9 @@ pub fn sse<S: Stream<Item = Event> + Send + 'static>(ctx: &Arc<Ctx>, s: S) -> im
 async fn logs(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
     let app = load(&ctx, &u, &id).await?;
     let c = app.container_id.context("the app has not been deployed yet")?;
-    let lines = ctx.docker.logs(&c, 300, true).map(|l| Event::default().data(l));
+    let lines = ctx.docker.logs(&c, 300, true).map(|l| Event::default().data(if l.is_empty() { " " } else { &l }));
     // Tell the page that the container ended, so it can reconnect to the next.
-    let end = futures_util::stream::once(async { Event::default().event("end").data("") });
+    let end = futures_util::stream::once(async { the_end() });
     Ok(sse(&ctx, lines.chain(end)))
 }
 
@@ -821,9 +827,9 @@ async fn deployment_log(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String
                     return None;
                 }
                 // Ask before reading, so nothing written in between is missed.
-                let active = one_deployment(&ctx, &id)
-                    .await
-                    .is_ok_and(|d| matches!(d["status"].as_str(), Some("queued" | "running")));
+                // The last lines come after the status has changed.
+                let writing = ctx.running().contains_key(&id);
+                let active = writing || one_deployment(&ctx, &id).await.is_ok_and(|d| matches!(d["status"].as_str(), Some("queued" | "running")));
                 if t.file.is_none() {
                     t.file = tokio::fs::File::open(&path).await.ok();
                 }
@@ -843,7 +849,7 @@ async fn deployment_log(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 } else {
                     t.done = true;
-                    return Some((Event::default().event("end").data(""), t));
+                    return Some((the_end(), t));
                 }
             }
         }
@@ -879,8 +885,38 @@ async fn webhook_info(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<Stri
 fn header<'a>(h: &'a HeaderMap, k: &str) -> &'a str {
     h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("")
 }
-fn repo_path(url: &str) -> String {
-    url::Url::parse(url).map(|u| u.path().trim_matches('/').trim_end_matches(".git").to_lowercase()).unwrap_or_default()
+/// Apps built from this repository. They keep following it when its name or its
+/// owner's name changes.
+async fn apps_of(ctx: &Ctx, source: &str, id: Option<i64>, name: &str) -> Result<Vec<App>> {
+    let load = async || {
+        let s = source.to_owned();
+        ctx.db.read(move |c| db::rows(c, "SELECT * FROM apps WHERE source_kind='git' AND parent_id IS NULL AND source_id=?", [s], App::from_row)).await
+    };
+    let mut all = load().await?;
+    if !all.iter().any(|a| git::is_repo(a, id, name)) {
+        // Perhaps renamed before hosty knew its number, or created again under the same name.
+        let mut asked = false;
+        for a in all.iter().filter(|a| a.repo_id.is_none() || git::is_repo(&App { repo_id: None, ..(*a).clone() }, None, name)) {
+            asked = true;
+            if let Err(e) = git::follow(ctx, a).await {
+                tracing::warn!("cannot find the repository of {} on GitHub: {e:#}", a.slug);
+            }
+        }
+        if asked {
+            all = load().await?;
+        }
+    }
+    all.retain(|a| git::is_repo(a, id, name));
+    let mut new_name = false;
+    for a in &all {
+        let url = git::renamed(&git::check_url(&a.repo_url)?, name);
+        new_name |= url.as_str() != a.repo_url;
+        git::moved(ctx, a, &url, id).await?;
+    }
+    if new_name && let Some(ctx) = ctx.me.upgrade() {
+        tokio::spawn(async move { git::follow_owners(&ctx).await });
+    }
+    Ok(all)
 }
 
 /// One address for all repositories shared with a GitHub App.
@@ -893,35 +929,32 @@ async fn hook_github(State(ctx): Cx, h: HeaderMap, body: Bytes) -> Out {
         .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, "wrong signature".into()))?
         .0;
     let v: Value = serde_json::from_slice(&body).context("invalid JSON")?;
-    if header(&h, "x-github-event") == "pull_request" {
-        let Some(pr) = git::parse_pull(&v) else { return ok() };
-        let repo = pr.repo.to_lowercase();
-        let apps = ctx.db.read(move |c| db::rows(c, "SELECT * FROM apps WHERE source_kind='git' AND previews=1 AND source_id=?", [source], App::from_row)).await?;
-        for a in apps.iter().filter(|a| repo_path(&a.repo_url) == repo) {
-            previews::handle(&ctx, a, &pr).await?;
+    match header(&h, "x-github-event") {
+        "pull_request" => {
+            let Some(pr) = git::parse_pull(&v) else { return ok() };
+            for a in apps_of(&ctx, &source, pr.repo_id, &pr.repo).await?.iter().filter(|a| a.previews) {
+                previews::handle(&ctx, a, &pr).await?;
+            }
+            ok()
         }
-        return ok();
-    }
-    if header(&h, "x-github-event") != "push" {
-        return ok();
-    }
-    let Some(push) = git::parse_push(&v) else { return ok() };
-    let apps = ctx
-        .db
-        .read(move |c| {
-            db::rows(c, "SELECT * FROM apps WHERE source_kind='git' AND auto_deploy=1 AND source_id=? AND branch=?", params![source, push.branch], App::from_row)
-                .map(|a| (a, push))
-        })
-        .await?;
-    let (apps, push) = apps;
-    let mut n = 0;
-    for a in apps {
-        if repo_path(&a.repo_url) == push.repo.to_lowercase() && git::touches(&a.watch_paths, push.files.as_deref()) {
-            deploy::enqueue(&ctx, &a.id, "push", None).await?;
-            n += 1;
+        "push" => {
+            let Some(push) = git::parse_push(&v) else { return ok() };
+            let mut n = 0;
+            for a in apps_of(&ctx, &source, push.repo_id, &push.repo).await? {
+                if a.auto_deploy && a.branch == push.branch && git::touches(&a.watch_paths, push.files.as_deref()) {
+                    deploy::enqueue(&ctx, &a.id, "push", None).await?;
+                    n += 1;
+                }
+            }
+            Ok(Json(json!({"deployed": n})))
         }
+        // The account has a new name.
+        "installation_target" => {
+            tokio::spawn(async move { git::follow_all(&ctx).await });
+            ok()
+        }
+        _ => ok(),
     }
-    Ok(Json(json!({"deployed": n})))
 }
 
 /// Per-app address for GitLab, Gitea, Bitbucket and plain GitHub webhooks.
@@ -939,7 +972,9 @@ async fn hook_app(State(ctx): Cx, Path(id): Path<String>, h: HeaderMap, body: By
     }
     let v: Value = serde_json::from_slice(&body).context("the webhook must send JSON")?;
     if let Some(pr) = git::parse_pull(&v) {
-        if app.previews && repo_path(&app.repo_url) == pr.repo.to_lowercase() {
+        // The owner's name may have changed since the app was created.
+        let short = |n: &str| n.trim_end_matches(".git").rsplit('/').next().unwrap_or_default().to_lowercase();
+        if app.previews && short(&app.repo_url) == short(&pr.repo) {
             previews::handle(&ctx, &app, &pr).await?;
         }
         return ok();

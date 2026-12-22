@@ -1,5 +1,5 @@
 //! Git access: credentials, branches, checkouts, the GitHub App.
-use crate::{Ctx, db::now};
+use crate::{Ctx, db::now, deploy::App};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{
     Engine,
@@ -64,22 +64,150 @@ pub async fn source(ctx: &Ctx, id: &str) -> Result<(String, String, String)> {
     Ok((kind, host, data))
 }
 
-pub async fn login(ctx: &Ctx, source_id: Option<&str>, repo: &url::Url) -> Result<Option<Login>> {
-    let Some(id) = source_id else { return Ok(None) };
-    let (kind, host, data) = source(ctx, id).await?;
-    // Never send a credential to a server it was not created for.
-    ensure!(repo.host_str() == Some(&host), "the selected Git connection is for {host}, not for this repository");
-    ensure!(repo.scheme() == "https", "credentials are only sent over https://");
-    let (user, secret) = if kind == "github_app" {
-        let app: GithubApp = serde_json::from_str(&data)?;
-        let full = repo.path().trim_matches('/').trim_end_matches(".git").to_owned();
-        ("x-access-token".into(), installation_token(ctx, &app, Some(&full)).await?.0)
-    } else {
-        let t: TokenSource = serde_json::from_str(&data)?;
-        let user = if t.username.is_empty() { "oauth2".into() } else { t.username };
-        (user, t.token)
+/// A repository as it is found right now.
+pub struct Place {
+    pub url: url::Url,
+    /// GitHub's number for it.
+    pub id: Option<i64>,
+    pub login: Option<Login>,
+}
+
+/// Finds a repository and the credentials for it. On GitHub the number leads,
+/// so a new account or repository name does not matter.
+pub async fn locate(ctx: &Ctx, source_id: Option<&str>, url: &url::Url, id: Option<i64>) -> Result<Place> {
+    let source = match source_id {
+        Some(s) => {
+            let (kind, host, data) = source(ctx, s).await?;
+            // Never send a credential to a server it was not created for.
+            ensure!(url.host_str() == Some(&host), "the selected Git connection is for {host}, not for this repository");
+            ensure!(url.scheme() == "https", "credentials are only sent over https://");
+            Some((kind, host, data))
+        }
+        None => None,
     };
-    Ok(Some(Login { host, user, secret }))
+    let name = path(url);
+    if let Some((kind, host, data)) = &source
+        && kind == "github_app"
+    {
+        let app: GithubApp = serde_json::from_str(data)?;
+        let mut found = shared(ctx, &app, &name, id).await;
+        // A repository that was deleted and created again has another number.
+        if found.is_err() && id.is_some() {
+            found = shared(ctx, &app, &name, None).await;
+        }
+        let (id, full, token) = found?;
+        let login = Some(Login { host: host.clone(), user: "x-access-token".into(), secret: token });
+        return Ok(Place { url: renamed(url, &full), id: Some(id), login });
+    }
+    let login = match source {
+        Some((_, host, data)) => {
+            let t: TokenSource = serde_json::from_str(&data)?;
+            let user = if t.username.is_empty() { "oauth2".into() } else { t.username };
+            Some(Login { host, user, secret: t.token })
+        }
+        None => None,
+    };
+    let mut place = Place { url: url.clone(), id, login };
+    if is_github(url) {
+        let token = place.login.as_ref().map_or("", |l| &l.secret);
+        let by_name = format!("/repos/{name}");
+        let mut v = match id {
+            Some(i) => github(ctx, reqwest::Method::GET, &format!("/repositories/{i}"), token, None).await,
+            None => github(ctx, reqwest::Method::GET, &by_name, token, None).await,
+        };
+        if v.is_err() && id.is_some() {
+            v = github(ctx, reqwest::Method::GET, &by_name, token, None).await;
+        }
+        // Only a help: git itself also follows a rename while GitHub remembers it.
+        if let Ok(v) = v
+            && let (Some(i), Some(full)) = (v["id"].as_i64(), v["full_name"].as_str())
+        {
+            place.url = renamed(url, full);
+            place.id = Some(i);
+        }
+    }
+    Ok(place)
+}
+fn is_github(url: &url::Url) -> bool {
+    url.host_str() == Some("github.com")
+}
+/// owner/name, as written.
+fn path(url: &url::Url) -> String {
+    url.path().trim_matches('/').trim_end_matches(".git").to_owned()
+}
+pub fn renamed(url: &url::Url, full: &str) -> url::Url {
+    let mut u = url.clone();
+    if full.split('/').filter(|p| !p.is_empty()).count() == 2 && !path(url).eq_ignore_ascii_case(full) {
+        u.set_path(&format!("/{full}.git"));
+    }
+    u
+}
+/// Whether an app is built from the repository of a webhook.
+pub fn is_repo(app: &App, id: Option<i64>, name: &str) -> bool {
+    match (app.repo_id, id) {
+        (Some(a), Some(b)) => a == b,
+        _ => !name.is_empty() && url::Url::parse(&app.repo_url).is_ok_and(|u| path(&u).eq_ignore_ascii_case(name)),
+    }
+}
+/// Saves where the repository of an app is now, also for other apps that use it.
+pub async fn moved(ctx: &Ctx, app: &App, url: &url::Url, id: Option<i64>) -> Result<()> {
+    let (old, new) = (app.repo_url.clone(), url.to_string());
+    if id.is_none() || app.repo_id == id && old == new {
+        return Ok(());
+    }
+    if old != new {
+        tracing::info!("the repository {old} is now {new}");
+    }
+    let i = app.id.clone();
+    ctx.db
+        .write(move |c| {
+            // The owner may have chosen another repository in the meantime.
+            c.execute("UPDATE apps SET repo_id=? WHERE id=? AND repo_url=?", params![id, i, old])?;
+            if old != new {
+                c.execute("UPDATE apps SET repo_url=? WHERE repo_id=?", params![new, id])?;
+            }
+            Ok(())
+        })
+        .await
+}
+/// Asks GitHub where the repository of an app is now.
+pub async fn follow(ctx: &Ctx, app: &App) -> Result<()> {
+    let p = locate(ctx, app.source_id.as_deref(), &check_url(&app.repo_url)?, app.repo_id).await?;
+    moved(ctx, app, &p.url, p.id).await
+}
+/// The repositories and connections that got a new name on GitHub.
+pub async fn follow_all(ctx: &Ctx) {
+    let apps = ctx
+        .db
+        .read(|c| {
+            crate::db::rows(
+                c,
+                "SELECT * FROM apps WHERE source_kind='git' AND parent_id IS NULL AND repo_url LIKE 'https://github.com/%'
+                 AND (repo_id IS NULL OR source_id IN (SELECT id FROM git_sources WHERE kind='github_app'))",
+                [],
+                App::from_row,
+            )
+        })
+        .await;
+    for a in apps.unwrap_or_default() {
+        if let Err(e) = follow(ctx, &a).await {
+            tracing::warn!("cannot find the repository of {} on GitHub: {e:#}", a.slug);
+        }
+    }
+    if let Err(e) = follow_owners(ctx).await {
+        tracing::warn!("cannot ask GitHub for the name of a connection: {e:#}");
+    }
+}
+/// A connection is named after the account that owns its GitHub App.
+pub async fn follow_owners(ctx: &Ctx) -> Result<()> {
+    for (id, mut app) in github_apps(ctx).await? {
+        let v = github(ctx, reqwest::Method::GET, "/app", &app_jwt(&app)?, None).await?;
+        let (Some(owner), Some(slug)) = (v["owner"]["login"].as_str().map(str::to_owned), v["slug"].as_str()) else { continue };
+        app.slug = slug.into();
+        let data = ctx.crypto.encrypt(&format!("git:{id}"), &serde_json::to_string(&app)?);
+        ctx.db.write(move |c| Ok(c.execute("UPDATE git_sources SET name=?,data=? WHERE id=?", params![owner, data, id])?)).await?;
+    }
+    Ok(())
 }
 
 /// A git command that never prompts, and gets credentials through its
@@ -154,6 +282,9 @@ pub async fn head(dir: &Path) -> Result<(String, String)> {
 // --- GitHub App ---
 
 fn app_jwt(app: &GithubApp) -> Result<String> {
+    if cfg!(test) && app.pem.is_empty() {
+        return Ok("jwt".into());
+    }
     use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
     let key = match PrivateKeyDer::from_pem_slice(app.pem.as_bytes())? {
         PrivateKeyDer::Pkcs1(k) => ring::signature::RsaKeyPair::from_der(k.secret_pkcs1_der()),
@@ -174,39 +305,73 @@ fn app_jwt(app: &GithubApp) -> Result<String> {
 }
 
 pub async fn github(ctx: &Ctx, method: reqwest::Method, path: &str, token: &str, body: Option<Value>) -> Result<Value> {
-    let mut r = ctx
-        .web
-        .request(method, format!("https://api.github.com{path}"))
-        .header("accept", "application/vnd.github+json");
-    if !token.is_empty() {
-        r = r.bearer_auth(token);
+    let api = &ctx.cfg.github_api;
+    let mut url = format!("{api}{path}");
+    for _ in 0..3 {
+        let mut r = ctx.web.request(method.clone(), &url).header("accept", "application/vnd.github+json");
+        if !token.is_empty() {
+            r = r.bearer_auth(token);
+        }
+        if let Some(b) = &body {
+            r = r.json(b);
+        }
+        let r = r.send().await.context("cannot reach GitHub")?;
+        let status = r.status();
+        // The answer for a repository whose name changed. The token must not go anywhere else.
+        if status.is_redirection() && method == reqwest::Method::GET {
+            let to = r.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or_default();
+            ensure!(to.strip_prefix(api.as_str()).is_some_and(|p| p.starts_with('/')), "GitHub sent hosty to an unexpected address");
+            url = to.to_owned();
+            continue;
+        }
+        let v: Value = r.json().await.unwrap_or_default();
+        ensure!(status.is_success(), "GitHub answered {status}: {}", v["message"].as_str().unwrap_or("no details"));
+        return Ok(v);
     }
-    if let Some(b) = body {
-        r = r.json(&b);
-    }
-    let r = r.send().await.context("cannot reach GitHub")?;
-    let status = r.status();
-    let v: Value = r.json().await.unwrap_or_default();
-    ensure!(status.is_success(), "GitHub answered {status}: {}", v["message"].as_str().unwrap_or("no details"));
-    Ok(v)
+    bail!("GitHub sent hosty in circles")
 }
 
-/// A one-hour token, limited to one repository when `repo` is given.
-async fn installation_token(ctx: &Ctx, app: &GithubApp, repo: Option<&str>) -> Result<(String, i64)> {
+/// (number, owner/name, one-hour token for it alone) of a repository that was
+/// shared with the GitHub App.
+async fn shared(ctx: &Ctx, app: &GithubApp, name: &str, id: Option<i64>) -> Result<(i64, String, String)> {
+    use reqwest::Method;
     let jwt = app_jwt(app)?;
-    let id = match repo {
-        Some(r) => {
-            github(ctx, reqwest::Method::GET, &format!("/repos/{r}/installation"), &jwt, None)
-                .await
-                .with_context(|| format!("the GitHub App has no access to {r}. Add the repository to its installation"))?["id"]
-                .as_i64()
+    let at = id.map_or_else(|| format!("/repos/{name}"), |i| format!("/repositories/{i}"));
+    let token = async |home: i64, only: Option<i64>| {
+        let body = only.map(|i| json!({"repository_ids": [i]}));
+        let t = github(ctx, Method::POST, &format!("/app/installations/{home}/access_tokens"), &jwt, body).await?;
+        t["token"].as_str().map(str::to_owned).context("GitHub sent no token")
+    };
+    // Usually GitHub knows at once which installation it is; otherwise look in all of them.
+    let homes = match github(ctx, Method::GET, &format!("{at}/installation"), &jwt, None).await {
+        Ok(v) => vec![v["id"].as_i64().context("GitHub sent no id")?],
+        Err(_) => installations(ctx, &jwt).await?,
+    };
+    ensure!(!homes.is_empty(), "the GitHub App is not installed on any account yet");
+    let mut last = None;
+    for home in homes {
+        let found = async {
+            let id = match id {
+                Some(i) => i,
+                None => github(ctx, Method::GET, &at, &token(home, None).await?, None).await?["id"].as_i64().context("GitHub sent no id")?,
+            };
+            // Refused when the repository is not shared with this installation.
+            let t = token(home, Some(id)).await?;
+            let v = github(ctx, Method::GET, &format!("/repositories/{id}"), &t, None).await?;
+            Ok::<_, anyhow::Error>((id, v["full_name"].as_str().context("GitHub sent no name")?.to_owned(), t))
         }
-        None => github(ctx, reqwest::Method::GET, "/app/installations", &jwt, None).await?[0]["id"].as_i64(),
+        .await;
+        match found {
+            Ok(f) => return Ok(f),
+            Err(e) => last = Some(e),
+        }
     }
-    .context("the GitHub App is not installed on any account yet")?;
-    let body = repo.map(|r| json!({"repositories": [r.rsplit('/').next()]}));
-    let t = github(ctx, reqwest::Method::POST, &format!("/app/installations/{id}/access_tokens"), &jwt, body).await?;
-    Ok((t["token"].as_str().context("GitHub sent no token")?.into(), id))
+    // The reason stays visible: GitHub may only be out of reach.
+    Err(last.context("unknown reason")?.context(format!("the GitHub App cannot read {name}. If this stays, add the repository to its installation")))
+}
+async fn installations(ctx: &Ctx, jwt: &str) -> Result<Vec<i64>> {
+    let v = github(ctx, reqwest::Method::GET, "/app/installations?per_page=100", jwt, None).await?;
+    Ok(v.as_array().into_iter().flatten().filter_map(|i| i["id"].as_i64()).collect())
 }
 
 #[derive(Serialize)]
@@ -221,9 +386,8 @@ pub async fn repositories(ctx: &Ctx, source_id: &str) -> Result<Vec<Repo>> {
     ensure!(kind == "github_app", "repository lists are only available for GitHub");
     let app: GithubApp = serde_json::from_str(&data)?;
     let jwt = app_jwt(&app)?;
-    let installs = github(ctx, reqwest::Method::GET, "/app/installations?per_page=100", &jwt, None).await?;
     let mut out = vec![];
-    for i in installs.as_array().into_iter().flatten().filter_map(|i| i["id"].as_i64()) {
+    for i in installations(ctx, &jwt).await? {
         let t = github(ctx, reqwest::Method::POST, &format!("/app/installations/{i}/access_tokens"), &jwt, None).await?;
         let token = t["token"].as_str().unwrap_or_default();
         for page in 1..=10 {
@@ -302,6 +466,7 @@ pub async fn update_hooks(ctx: &Ctx, base: &str) -> Result<()> {
 pub struct Push {
     pub branch: String,
     pub repo: String,
+    pub repo_id: Option<i64>,
     /// None when the host does not list them.
     pub files: Option<Vec<String>>,
 }
@@ -327,12 +492,14 @@ pub fn parse_push(v: &Value) -> Option<Push> {
     Some(Push {
         branch: branch.into(),
         repo: v["repository"]["full_name"].as_str().unwrap_or_default().into(),
+        repo_id: v["repository"]["id"].as_i64(),
         files: files.filter(|f| !f.is_empty()),
     })
 }
 #[derive(Debug, PartialEq)]
 pub struct Pull {
     pub repo: String,
+    pub repo_id: Option<i64>,
     pub number: i64,
     pub branch: String,
     pub base: String,
@@ -356,6 +523,7 @@ pub fn parse_pull(v: &Value) -> Option<Pull> {
     }
     Some(Pull {
         repo: repo.into(),
+        repo_id: v["repository"]["id"].as_i64(),
         number: v["number"].as_i64().or_else(|| p["number"].as_i64())?,
         branch: head["ref"].as_str()?.into(),
         base: p["base"]["ref"].as_str()?.into(),

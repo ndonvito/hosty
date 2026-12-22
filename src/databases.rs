@@ -5,7 +5,7 @@ use crate::{
     db::{self, now},
     deploy,
     docker::RunSpec,
-    notify::{self, Event},
+    notify::{self, About, Event, Level},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -204,7 +204,7 @@ pub fn create(ctx: &Arc<Ctx>, id: String) {
         if let Err(e) = start_new(&ctx, &d).await {
             tracing::warn!("database {} failed: {e:#}", d.slug);
             _ = set_state(&ctx, &id, "failed", format!("{e:#}"), None).await;
-            notify::send(&ctx, Event::Down, &format!("Database {} could not start", d.name), &format!("{e:#}"));
+            notify::send(&ctx, Event::Down, Level::Bad, About::Database(id.clone()), &format!("Database {} could not start", d.name), &format!("{e:#}"));
         }
     });
 }

@@ -79,8 +79,8 @@ async fn update(ctx: &Ctx, app: &App, id: &str, branch: &str) -> Result<()> {
     ctx.db
         .write(move |c| {
             c.execute(
-                "UPDATE apps SET (repo_url,source_id,build_type,root_dir,dockerfile,static_dir,build_cmd,start_cmd,port,health_path,health_timeout,cpu_limit,mem_limit_mb,shield)
-                 =(SELECT repo_url,source_id,build_type,root_dir,dockerfile,static_dir,build_cmd,start_cmd,port,health_path,health_timeout,cpu_limit,mem_limit_mb,shield
+                "UPDATE apps SET (repo_url,repo_id,source_id,build_type,root_dir,dockerfile,static_dir,build_cmd,start_cmd,port,health_path,health_timeout,cpu_limit,mem_limit_mb,shield)
+                 =(SELECT repo_url,repo_id,source_id,build_type,root_dir,dockerfile,static_dir,build_cmd,start_cmd,port,health_path,health_timeout,cpu_limit,mem_limit_mb,shield
                  FROM apps WHERE id=?1),branch=?2 WHERE id=?3",
                 params![parent, branch, id],
             )?;

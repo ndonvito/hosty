@@ -3,7 +3,7 @@ use crate::{
     Ctx, cloudflare,
     db::{self, now},
     net,
-    notify::{self, Event},
+    notify::{self, About, Event, Level},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::ArcSwap;
@@ -187,7 +187,7 @@ async fn issue_and_record(ctx: &Ctx, host: &str) {
             let msg = format!("{e:#}");
             // A certificate that still works, but not for long.
             if ctx.certs.expires_soon(host) {
-                notify::send(ctx, Event::Server, &format!("The certificate of {host} cannot be renewed"), &msg);
+                notify::send(ctx, Event::Certificate, Level::Bad, About::Host(host.into()), &format!("The certificate of {host} cannot be renewed"), &msg);
             }
             ctx.db
                 .write(move |c| {

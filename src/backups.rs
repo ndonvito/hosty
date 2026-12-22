@@ -3,7 +3,7 @@ use crate::{
     Ctx, crypto,
     databases::{self, Database},
     db::{self, now},
-    notify::{self, Event},
+    notify::{self, About, Event, Level},
     s3::Bucket,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -155,6 +155,8 @@ async fn perform(ctx: &Arc<Ctx>, id: &str) -> Result<()> {
                     Ok(())
                 })
                 .await?;
+            let text = format!("{} MB, {}", (size as f64 / 1e6 * 10.).ceil() / 10., if b.place.is_empty() { "on this server" } else { "on the S3 storage" });
+            notify::send(ctx, Event::BackupDone, Level::Good, About::backup(&b.kind, &b.target), &format!("{} was backed up", b.name), &text);
             if let Err(e) = rotate(ctx, &b.plan).await {
                 tracing::warn!("cannot delete old backups: {e:#}");
             }
@@ -163,7 +165,7 @@ async fn perform(ctx: &Arc<Ctx>, id: &str) -> Result<()> {
         Err(e) => {
             tracing::warn!("backup of {} failed: {e:#}", b.name);
             let text = format!("{e:#}");
-            notify::send(ctx, Event::Backup, &format!("Backup of {} failed", b.name), &text);
+            notify::send(ctx, Event::Backup, Level::Bad, About::backup(&b.kind, &b.target), &format!("Backup of {} failed", b.name), &text);
             ctx.db
                 .write(move |c| {
                     c.execute("UPDATE backups SET status='failed',error=?,finished_at=? WHERE id=?", params![text, now(), i])?;
@@ -363,7 +365,7 @@ pub async fn restore(ctx: &Arc<Ctx>, id: &str, into: Option<String>) -> Result<(
             Ok(()) => ("done", String::new(), now()),
             Err(e) => {
                 tracing::warn!("restoring {} failed: {e:#}", b.name);
-                notify::send(&ctx, Event::Backup, &format!("Restoring {} failed", b.name), &format!("{e:#}"));
+                notify::send(&ctx, Event::Backup, Level::Bad, About::backup(&b.kind, &b.target), &format!("Restoring {} failed", b.name), &format!("{e:#}"));
                 ("failed", format!("{e:#}"), now())
             }
         };

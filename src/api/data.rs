@@ -178,7 +178,7 @@ async fn action(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
 async fn logs(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
     let c = load(&ctx, &u, &id).await?.container_id.context("the database is not ready yet")?;
     let lines = ctx.docker.logs(&c, 300, true).map(|l| Event::default().data(l));
-    let end = futures_util::stream::once(async { Event::default().event("end").data("") });
+    let end = futures_util::stream::once(async { apps::the_end() });
     Ok(apps::sse(&ctx, lines.chain(end)))
 }
 async fn usage(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Out {

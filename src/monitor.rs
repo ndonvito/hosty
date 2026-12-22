@@ -77,19 +77,27 @@ pub fn server(data_dir: &Path) -> Server {
     }
 }
 pub fn container(pid: i64) -> Usage {
-    let group = read(format!("/proc/{pid}/cgroup"))
-        .and_then(|s| Some(format!("/sys/fs/cgroup{}", s.lines().find_map(|l| l.strip_prefix("0::"))?)));
-    let get = |f: &str| read(format!("{}/{f}", group.as_ref()?));
-    // Files cached by the kernel can be dropped at any time, so they do not count.
-    let memory = get("memory.current").and_then(|c| {
-        let cache = field(&get("memory.stat")?, "inactive_file ").unwrap_or(0);
-        Some(c.trim().parse::<u64>().ok()?.saturating_sub(cache))
-    });
+    let path = read(format!("/proc/{pid}/cgroup")).and_then(|s| Some(s.lines().find_map(|l| l.strip_prefix("0::/"))?.to_owned()));
     Usage {
-        cpu_usec: get("cpu.stat").and_then(|s| field(&s, "usage_usec ")),
-        memory,
         network: read(format!("/proc/{pid}/net/dev")).map(|s| network(&s)),
+        ..path.and_then(|p| group(&p)).unwrap_or_default()
     }
+}
+/// The group Docker made for a container. None when it is somewhere else.
+pub fn container_group(id: &str) -> Option<Usage> {
+    group(&format!("system.slice/docker-{id}.scope")).or_else(|| group(&format!("docker/{id}")))
+}
+/// What all processes of a control group use together.
+pub fn group(path: &str) -> Option<Usage> {
+    let get = |f: &str| read(format!("/sys/fs/cgroup/{path}/{f}"));
+    let current = get("memory.current")?.trim().parse::<u64>().ok()?;
+    let memory = current.saturating_sub(get("memory.stat").map_or(0, |s| cache(&s)));
+    Some(Usage { cpu_usec: get("cpu.stat").and_then(|s| field(&s, "usage_usec ")), memory: Some(memory), network: None })
+}
+/// Copies of files that the kernel drops when memory is needed. They do not
+/// count as used, just as in the number for the whole server.
+fn cache(stat: &str) -> u64 {
+    ["inactive_file ", "active_file ", "slab_reclaimable "].iter().filter_map(|f| field(stat, f)).sum()
 }
 
 #[cfg(test)]
@@ -99,6 +107,7 @@ mod tests {
     fn parses_kernel_files() {
         assert_eq!(cpu("cpu  10 0 20 60 10 0 0 0 5 0\ncpu0 1"), Some((30, 100)));
         assert_eq!(memory("MemTotal: 100 kB\nMemFree: 5 kB\nMemAvailable: 40 kB\n"), Some((61440, 102400)));
+        assert_eq!(cache("anon 5\nfile 90\ninactive_file 10\nactive_file 20\nslab_reclaimable 3\nslab 9\n"), 33);
         let dev = "Inter-| Receive\n face |bytes\n    lo: 9 0 0 0 0 0 0 0 9 0\n  eth0: 100 1 0 0 0 0 0 0 250 2\n";
         assert_eq!(network(dev), (100, 250));
     }

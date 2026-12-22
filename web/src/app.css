@@ -135,8 +135,19 @@
   .card {
     @apply rounded-xl border border-line bg-card shadow-xs;
   }
+  /* Lines between rows start where their text starts. */
   .rows > * + * {
-    @apply border-t border-line;
+    background: linear-gradient(var(--color-line) 0 0) top / calc(100% - 2rem) 1px no-repeat;
+  }
+  /* More about a row, from edge to edge. For rows with px-4 and py-3.5. */
+  .strip {
+    @apply -mx-4 mt-3.5 border-t border-line bg-sunk px-4 py-3;
+    & + & {
+      @apply mt-0;
+    }
+    &:last-child {
+      @apply -mb-3.5;
+    }
   }
   .note {
     @apply rounded-lg border border-line bg-sunk px-3.5 py-3;

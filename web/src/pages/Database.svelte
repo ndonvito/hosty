@@ -92,7 +92,7 @@
 {:else if d}
   {const x = $derived(d.database)}
   {const [title, sub] = $derived(titles[tab] ?? [x.name, `${engines[x.engine] ?? x.engine} ${x.version}`])}
-  <Page {title} {sub} crumbs={[{ name: d.project, href: '/' }, ...(titles[tab] ? [{ name: x.name, href: `/databases/${id}` }] : [])]}>
+  <Page {title} {sub} crumbs={[{ name: d.project, href: `/projects/${x.project_id}` }, ...(titles[tab] ? [{ name: x.name, href: `/databases/${id}` }] : [])]}>
     {#snippet bar()}
       <Status {...databaseHealth(x, d!.up)} />
       {#if can.deploy && x.state !== 'creating'}
@@ -107,9 +107,9 @@
     {#if tab === 'backups'}<Backups kind="database" target={id} />
     {:else if tab === 'monitoring'}<Stats {stats} /><History path="/databases/{id}/history" memory={limit || undefined} />
     {:else if tab === 'logs'}
-      <Frame title="Output">{#if x.container_id}{#key x.container_id}<Log path="/databases/{id}/logs" live />{/key}{:else}<p class="text-dim">Logs appear here when the database has started.</p>{/if}</Frame>
+      <Frame title="Output" flush={!!x.container_id}>{#if x.container_id}{#key x.container_id}<Log path="/databases/{id}/logs" live />{/key}{:else}<p class="text-dim">Logs appear here when the database has started.</p>{/if}</Frame>
     {:else if tab === 'terminal'}
-      <Frame title="Shell">{#if x.container_id && d.up}{#key x.container_id}<Terminal path="/databases/{id}/terminal" />{/key}{:else}<p class="text-dim">Start the database first.</p>{/if}</Frame>
+      <Frame title="Shell" flush={!!x.container_id && d.up}>{#if x.container_id && d.up}{#key x.container_id}<Terminal path="/databases/{id}/terminal" />{/key}{:else}<p class="text-dim">Start the database first.</p>{/if}</Frame>
     {:else if tab === 'settings'}
       <form class="flex flex-col gap-6" onsubmit={(e) => { e.preventDefault(); attempt(async () => {
         await api('PATCH', `/databases/${id}`, { name, mem_limit_mb: mem || null, ...(can.admin ? { public_port: open || null } : {}) }); await load();
