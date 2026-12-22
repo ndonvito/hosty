@@ -59,7 +59,8 @@ main() {
     fi
   fi
   if [[ $harden == yes ]]; then secure; fi
-  finish
+  # During an upgrade, the outer run of this script says how it went.
+  if [[ -z ${HOSTY_RESTORE_POINT:-} ]]; then finish; fi
 }
 
 # Piped scripts have no keyboard input of their own, so read the terminal.

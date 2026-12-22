@@ -62,7 +62,7 @@ async fn install(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<
             }
             let host = c2.cfg.default_host(&slug);
             c.execute(
-                "INSERT INTO apps(id,project_id,name,slug,source_kind,image,port,start_cmd,health_path,health_timeout,webhook_secret,created_at) VALUES (?,?,?,?,'image',?,?,?,?,300,?,?)",
+                "INSERT INTO apps(id,project_id,name,slug,source_kind,image,port,start_cmd,health_path,health_timeout,webhook_secret,created_at) VALUES (?,?,?,?,'image',?,?,?,?,600,?,?)",
                 params![id, b.project_id, n, slug, t.image, t.port, t.start_cmd, t.health_path, crypto::token(), now()],
             )?;
             c.execute("INSERT INTO domains(id,app_id,host,https,created_at) VALUES (?,?,?,0,?)", params![crypto::id(), id, host, now()])?;

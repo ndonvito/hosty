@@ -151,7 +151,12 @@ async fn protect(req: Request, next: Next) -> Response {
         return ApiError(StatusCode::FORBIDDEN, "missing x-hosty header".into()).into_response();
     }
     let api = path.starts_with("/api/");
-    let mut r = next.run(req).await;
+    let mut r = if safe {
+        next.run(req).await
+    } else {
+        // When somebody closes the page, a change must not stop halfway.
+        tokio::spawn(next.run(req)).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    };
     let h = r.headers_mut();
     for (k, v) in [
         ("x-content-type-options", "nosniff"),

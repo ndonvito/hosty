@@ -255,12 +255,14 @@ async fn execute(ctx: &Arc<Ctx>, id: &str, app_id: &str, cancel: &CancellationTo
     let i = id.to_owned();
     let about = ctx.db.read(move |c| Ok(c.query_row("SELECT a.name,d.commit_msg FROM deployments d JOIN apps a ON a.id=d.app_id WHERE d.id=?", [i], |r| Ok((r.get(0)?, r.get(1)?)))?));
     let (name, message): (String, String) = about.await.unwrap_or_default();
+    // Without a name the app was deleted in the meantime, and nobody needs to hear about it.
+    let tell = |event, title: String, text: &str| if !name.is_empty() { notify::send(ctx, event, &title, text) };
     let saved = match result {
         Ok(()) => {
             if let Err(e) = prune_images(ctx, app_id).await {
                 tracing::warn!("cannot remove old images: {e:#}");
             }
-            notify::send(ctx, Event::Deployed, &format!("{name} was deployed"), &message);
+            tell(Event::Deployed, format!("{name} was deployed"), &message);
             Ok(())
         }
         Err(_) if cancel.is_cancelled() => finish(ctx, id, "canceled", "", "").await,
@@ -270,7 +272,7 @@ async fn execute(ctx: &Arc<Ctx>, id: &str, app_id: &str, cancel: &CancellationTo
             let error = format!("{e:#}");
             let hint = e.downcast_ref::<Hinted>().map_or_else(|| build::hint(&text[start..]).to_owned(), |h| h.hint.clone());
             tracing::warn!("deployment {id} failed: {error}");
-            notify::send(ctx, Event::DeployFailed, &format!("Deploying {name} failed"), &format!("{error}\n{hint}\n{message}"));
+            tell(Event::DeployFailed, format!("Deploying {name} failed"), &format!("{error}\n{hint}\n{message}"));
             finish(ctx, id, "failed", &error, &hint).await
         }
     };
@@ -555,7 +557,7 @@ async fn release(ctx: &Arc<Ctx>, id: &str, app: &App, snap: &Snapshot, image: &s
     let (new, port) = match started {
         Ok(x) => x,
         Err(e) => {
-            if let (true, Some(o)) = (recreate, &old) {
+            if let (true, Some(o)) = (recreate && app.desired == "running", &old) {
                 log.step("Starting the previous version again").await;
                 ctx.docker.start(o).await.context("the previous version could not be started again")?;
             }

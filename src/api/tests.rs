@@ -405,6 +405,12 @@ async fn deleting_keeps_data_unless_asked() {
         assert_eq!(removed, delete_data);
         assert!(s.docker.running().is_empty());
     }
+    // Closing the page does not stop it halfway.
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    let gone = async { while !s.docker.running().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await } };
+    assert!(futures_util::FutureExt::now_or_never(s.call("DELETE", &format!("/api/apps/{app}"), json!({}))).is_none());
+    tokio::time::timeout(Duration::from_secs(5), gone).await.expect("the app is deleted");
 }
 
 #[tokio::test]

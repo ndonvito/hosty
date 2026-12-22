@@ -1,7 +1,7 @@
 [
   {"id": "wordpress", "name": "WordPress", "text": "Websites and blogs", "website": "https://wordpress.org", "image": "wordpress:6-apache", "port": 80, "database": "mariadb", "volumes": ["/var/www/html"],
    "env": {"WORDPRESS_DB_HOST": "{db.host}", "WORDPRESS_DB_USER": "app", "WORDPRESS_DB_PASSWORD": "{db.password}", "WORDPRESS_DB_NAME": "app"}, "note": "Open the site to choose its name and create the first account."},
-  {"id": "ghost", "name": "Ghost", "text": "Publishing and newsletters", "website": "https://ghost.org", "image": "ghost:6-alpine", "port": 2368, "database": "mysql", "volumes": ["/var/lib/ghost/content"],
+  {"id": "ghost", "name": "Ghost", "text": "Publishing and newsletters", "website": "https://ghost.org", "image": "ghost:6-alpine", "port": 2368, "health_path": "/", "database": "mysql", "volumes": ["/var/lib/ghost/content"],
    "env": {"url": "{url}", "database__client": "mysql", "database__connection__host": "{db.host}", "database__connection__user": "app", "database__connection__password": "{db.password}", "database__connection__database": "app", "security__staffDeviceVerification": "false"},
    "note": "Create the first account at /ghost. After you add a domain, set the variable url to it."},
   {"id": "nextcloud", "name": "Nextcloud", "text": "Files, calendar and contacts", "website": "https://nextcloud.com", "image": "nextcloud:32-apache", "port": 80, "database": "mariadb", "volumes": ["/var/www/html"],

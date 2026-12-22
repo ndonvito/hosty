@@ -33,6 +33,15 @@ ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectClock=yes
 LockPersonality=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=~CAP_SYS_BOOT CAP_SYS_RAWIO CAP_SYS_TIME CAP_MKNOD CAP_NET_ADMIN CAP_SYSLOG CAP_BPF CAP_PERFMON CAP_AUDIT_CONTROL CAP_AUDIT_READ
+SystemCallArchitectures=native
+SystemCallFilter=~@module @reboot @swap @raw-io @mount @clock @obsolete @cpu-emulation
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
