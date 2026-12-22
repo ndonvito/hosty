@@ -553,11 +553,15 @@ async fn domain_add(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extensi
             Ok(())
         })
         .await?;
+    let mut not_ours = false;
     if b.create_dns {
         whole(&u)?;
         let d = did.clone();
         let saved = match cloudflare::create_record(&ctx, &host, b.proxied).await {
-            Ok(r) => ctx.db.write(move |c| Ok(c.execute("UPDATE domains SET cf_record=? WHERE id=?", params![r, d])?)).await,
+            Ok(r) => {
+                not_ours = r.is_empty();
+                keep_record(&ctx, d, r).await
+            }
             Err(e) => {
                 ctx.db.write(move |c| Ok(c.execute("DELETE FROM domains WHERE id=?", [d])?)).await?;
                 Err(e)
@@ -568,7 +572,11 @@ async fn domain_add(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extensi
     deploy::refresh_routes(&ctx).await?;
     ctx.cert_wake.notify_one();
     audit(&ctx, &u, &v, "added domain", &host).await?;
-    Ok(Json(json!({"id": did})))
+    Ok(Json(json!({"id": did, "not_ours": not_ours})))
+}
+async fn keep_record(ctx: &Ctx, domain: String, record: String) -> Result<()> {
+    ctx.db.write(move |c| Ok(c.execute("UPDATE domains SET cf_record=? WHERE id=?", params![record, domain])?)).await?;
+    Ok(())
 }
 /// (host, Cloudflare record)
 async fn domain_host(ctx: &Ctx, u: &User, app: &str, id: &str) -> Result<(String, String), ApiError> {
@@ -596,28 +604,45 @@ async fn domain_check(State(ctx): Cx, Viewer(u): Viewer, Path((id, did)): Path<(
 #[derive(Deserialize)]
 struct EditDomain {
     https: Option<bool>,
+    /// Whether hosty keeps a DNS record for it at Cloudflare.
+    dns: Option<bool>,
     proxied: Option<bool>,
 }
-/// Turns HTTPS or Cloudflare's proxy on or off, and asks for a certificate again right away.
-async fn domain_edit(State(ctx): Cx, Deployer(u): Deployer, Path((id, did)): Path<(String, String)>, Json(b): Json<EditDomain>) -> Out {
+/// Turns HTTPS, the DNS record or Cloudflare's proxy on or off, and asks for a certificate again right away.
+async fn domain_edit(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path((id, did)): Path<(String, String)>, Json(b): Json<EditDomain>) -> Out {
     let (host, record) = domain_host(&ctx, &u, &id, &did).await?;
-    if let Some(on) = b.proxied {
+    let mut not_ours = false;
+    if b.dns.is_some() || b.proxied.is_some() {
         whole(&u)?;
+    }
+    if b.dns == Some(true) && record.is_empty() {
+        let r = cloudflare::create_record(&ctx, &host, b.proxied.unwrap_or(false)).await?;
+        not_ours = r.is_empty();
+        keep_record(&ctx, did.clone(), r).await?;
+    } else if b.dns == Some(false) {
+        if !record.is_empty() {
+            cloudflare::token(&ctx).await?.context("Cloudflare is not connected")?;
+            cloudflare::delete_record(&ctx, &record).await?;
+            keep_record(&ctx, did.clone(), String::new()).await?;
+        }
+    } else if let Some(on) = b.proxied {
         ensure_record(&record)?;
         cloudflare::set_proxied(&ctx, &record, on).await?;
     }
+    let h = host.clone();
     ctx.db
         .write(move |c| {
             if let Some(h) = b.https {
                 c.execute("UPDATE domains SET https=? WHERE id=?", params![h, did])?;
             }
-            c.execute("UPDATE certs SET retry_at=0 WHERE host=?", [host])?;
+            c.execute("UPDATE certs SET retry_at=0 WHERE host=?", [h])?;
             Ok(())
         })
         .await?;
     deploy::refresh_routes(&ctx).await?;
     ctx.cert_wake.notify_one();
-    ok()
+    audit(&ctx, &u, &v, "changed domain", &host).await?;
+    Ok(Json(json!({"not_ours": not_ours})))
 }
 fn ensure_record(r: &str) -> Result<()> {
     ensure!(!r.is_empty(), "hosty did not create this DNS record, so change it at Cloudflare");

@@ -129,6 +129,31 @@
       @apply font-medium;
     }
   }
+  /* A checkbox that looks like a switch. */
+  .switch {
+    @apply relative mt-0.5 h-5 w-9 appearance-none rounded-full border border-edge bg-sunk transition-colors;
+    inline-size: 2.25rem;
+    block-size: 1.25rem;
+    &::before {
+      content: '';
+      @apply absolute top-0.5 left-0.5 size-3.5 rounded-full bg-dim transition-transform motion-reduce:transition-none;
+    }
+    &:checked {
+      @apply border-main bg-main;
+    }
+    &:checked::before {
+      @apply translate-x-4 bg-white;
+    }
+    &:disabled {
+      @apply cursor-not-allowed opacity-50;
+    }
+    @media (forced-colors: active) {
+      appearance: auto;
+      &::before {
+        content: none;
+      }
+    }
+  }
   .hint {
     @apply text-[0.8125rem] text-dim;
   }

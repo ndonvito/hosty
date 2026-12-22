@@ -15,7 +15,7 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 
 **Domains**
 - Automatic Let's Encrypt certificates, plus a free address for every app before you own a domain.
-- Cloudflare: creates DNS records, switches the proxy, issues wildcard certificates and shows visitors' real addresses.
+- Cloudflare: creates DNS records with a switch at each domain, controls the proxy, issues wildcard certificates and shows visitors' real addresses.
 
 **Data**
 - PostgreSQL, MySQL, MariaDB, MongoDB and Redis, private unless you open them.

@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::bail;
 use async_trait::async_trait;
+use axum::extract::{Path, Query};
 use futures_util::stream::{self, BoxStream, StreamExt};
 use std::{
     collections::HashMap,
@@ -181,7 +182,8 @@ impl Server {
     async fn bare() -> Self {
         Self::with("http://127.0.0.1:1").await
     }
-    async fn with(github: &str) -> Self {
+    /// `api` stands in for GitHub and Cloudflare.
+    async fn with(api: &str) -> Self {
         _ = crate::tls_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let any = "127.0.0.1:0".parse().unwrap();
@@ -194,8 +196,8 @@ impl Server {
             public_ip: "10.1.2.3".into(),
             acme_directory: "http://127.0.0.1:1/".into(),
             acme_ca: None,
-            cloudflare_api: "http://127.0.0.1:1".into(),
-            github_api: github.into(),
+            cloudflare_api: api.into(),
+            github_api: api.into(),
             releases: "http://127.0.0.1:1".into(),
         };
         let docker = Arc::new(Fake::default());
@@ -924,6 +926,74 @@ async fn messages_arrive_and_secrets_stay_out() {
     assert_eq!(events, ["test", "deploy_failed"]);
     let stored: String = s.ctx.db.read(|c| Ok(c.query_row("SELECT data FROM channels", [], |r| r.get(0))?)).await.unwrap();
     assert!(!stored.contains("hook-secret") && !s.ok("GET", "/api/channels", json!({})).await.to_string().contains("hook-secret"));
+}
+
+#[tokio::test]
+async fn domains_get_and_lose_their_cloudflare_record() {
+    // (name, content, proxied) by id
+    type Records = Arc<Mutex<std::collections::BTreeMap<String, Value>>>;
+    let all: Records = Arc::default();
+    all.lock().unwrap().insert("old1".into(), json!({"id": "old1", "type": "A", "name": "there.example.com", "content": "10.1.2.3", "proxied": false}));
+    all.lock().unwrap().insert("old2".into(), json!({"id": "old2", "type": "A", "name": "used.example.com", "content": "9.9.9.9", "proxied": false}));
+    let good = |v: Value| Json(json!({"success": true, "result": v}));
+    let (a, b, c, d) = (all.clone(), all.clone(), all.clone(), all.clone());
+    let one = axum::routing::patch(async move |Path((_, id)): Path<(String, String)>, Json(v): Json<Value>| {
+        b.lock().unwrap().get_mut(&id).unwrap()["proxied"] = v["proxied"].clone();
+        good(json!({}))
+    })
+    .delete(async move |Path((_, id)): Path<(String, String)>| match c.lock().unwrap().remove(&id) {
+        Some(_) => (StatusCode::OK, good(json!({}))),
+        None => (StatusCode::NOT_FOUND, Json(json!({"success": false, "errors": [{"message": "Record does not exist."}]}))),
+    });
+    let list = axum::routing::get(async move |Query(q): Query<HashMap<String, String>>| good(a.lock().unwrap().values().filter(|r| r["name"] == q["name"]).cloned().collect()))
+        .post(async move |Json(mut v): Json<Value>| {
+            let id = format!("new{}", d.lock().unwrap().len());
+            v["id"] = json!(id);
+            d.lock().unwrap().insert(id, v.clone());
+            good(v)
+        });
+    let app = Router::new()
+        .route("/zones", axum::routing::get(async move || good(json!([{"id": "z1", "name": "example.com"}]))))
+        .route("/zones/{z}/dns_records", list)
+        .route("/zones/{z}/dns_records/{id}", one);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    let s = Server::with(&url).await.ready().await;
+    s.ok("PUT", "/api/cloudflare", json!({"token": "secret"})).await;
+    let (app, _) = s.app(json!({})).await;
+    let p = format!("/api/apps/{app}/domains");
+    let find = |name: &str| all.lock().unwrap().values().find(|r| r["name"] == name).cloned();
+    let managed = async |id: &str| {
+        let v = s.ok("GET", &format!("/api/apps/{app}"), json!({})).await;
+        v["domains"].as_array().unwrap().iter().find(|d| d["id"] == id).unwrap()["dns_by_hosty"].clone()
+    };
+    // Added without a record, which comes later.
+    let id = s.ok("POST", &p, json!({"host": "www.example.com"})).await["id"].as_str().unwrap().to_owned();
+    assert!(find("www.example.com").is_none());
+    let one = format!("{p}/{id}");
+    s.ok("PATCH", &one, json!({"dns": true, "proxied": true})).await;
+    let r = find("www.example.com").unwrap();
+    assert_eq!((&r["content"], &r["proxied"], managed(&id).await), (&json!("10.1.2.3"), &json!(true), json!(true)));
+    s.ok("PATCH", &one, json!({"dns": true, "proxied": false})).await;
+    assert_eq!(find("www.example.com").unwrap()["proxied"], false);
+    // Changing something else leaves the record alone.
+    s.ok("PATCH", &one, json!({"https": false})).await;
+    assert!(find("www.example.com").is_some());
+    s.ok("PATCH", &one, json!({"dns": false})).await;
+    assert!(find("www.example.com").is_none() && managed(&id).await == false);
+    // Removed at Cloudflare by hand: turning it off here still works.
+    s.ok("PATCH", &one, json!({"dns": true})).await;
+    all.lock().unwrap().retain(|_, r| r["name"] != "www.example.com");
+    s.ok("PATCH", &one, json!({"dns": false})).await;
+    // Records of other people are used or refused, but never changed.
+    let v = s.ok("POST", &p, json!({"host": "there.example.com", "create_dns": true, "proxied": true})).await;
+    assert_eq!((&v["not_ours"], managed(v["id"].as_str().unwrap()).await), (&json!(true), json!(false)));
+    let v = s.ok("POST", &p, json!({"host": "used.example.com"})).await;
+    let (st, e) = s.call("PATCH", &format!("{p}/{}", v["id"].as_str().unwrap()), json!({"dns": true})).await;
+    assert!(st == 400 && e.to_string().contains("already has a record (A)"), "{e}");
+    s.ok("DELETE", &format!("{p}/{}", v["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!((find("there.example.com").unwrap()["proxied"].clone(), find("used.example.com").unwrap()["content"].clone()), (json!(false), json!("9.9.9.9")));
 }
 
 #[tokio::test]

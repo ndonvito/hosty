@@ -77,7 +77,7 @@ pub async fn create_record(ctx: &Ctx, host: &str, proxied: bool) -> Result<Strin
             return Ok(String::new());
         }
         if matches!(k, "A" | "AAAA" | "CNAME") {
-            bail!("{host} already has a {k} record pointing to {v}. hosty does not change records it did not create; edit it at Cloudflare.");
+            bail!("{host} already has a record ({k}) pointing to {v}. hosty does not change records it did not create; edit it at Cloudflare.");
         }
     }
     let body = json!({"type": kind, "name": host, "content": ctx.cfg.public_ip, "ttl": 1, "proxied": proxied, "comment": COMMENT});
@@ -91,8 +91,11 @@ fn path(record: &str) -> Result<String> {
 }
 pub async fn delete_record(ctx: &Ctx, record: &str) -> Result<()> {
     let Some(t) = token(ctx).await? else { return Ok(()) };
-    call(ctx, &t, Method::DELETE, &path(record)?, None).await?;
-    Ok(())
+    match call(ctx, &t, Method::DELETE, &path(record)?, None).await {
+        // Somebody removed it at Cloudflare already.
+        Err(e) if e.to_string().starts_with("Cloudflare answered 404") => Ok(()),
+        r => r.map(|_| ()),
+    }
 }
 pub async fn record(ctx: &Ctx, record: &str) -> Result<Value> {
     let t = token(ctx).await?.context("Cloudflare is not connected")?;

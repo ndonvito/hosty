@@ -3,7 +3,7 @@
   import Copy from '../lib/Copy.svelte';
   import Dialog from '../lib/Dialog.svelte';
   import Frame from '../lib/Frame.svelte';
-  import { attempt, can } from '../lib/state.svelte';
+  import { attempt, can, say } from '../lib/state.svelte';
   import Status from '../lib/Status.svelte';
 
   let { d, load }: { d: Detail; load: () => Promise<void> } = $props();
@@ -30,6 +30,32 @@
   if (can.create) get<typeof zones>('/cloudflare/zones').then((z) => (zones = z), () => {});
   let record = $state(true);
   let proxied = $state(false);
+  let edit: Dialog;
+  let secure = $state(true);
+  /** Whether Cloudflare's proxy was on when the dialog opened. */
+  let before = $state<boolean | null>(null);
+  function change(x: Domain) {
+    chosen = x;
+    host = x.host;
+    secure = x.https;
+    record = x.dns_by_hosty;
+    before = dns[x.id]?.proxied ?? null;
+    proxied = before ?? false;
+    edit.open();
+  }
+  async function save() {
+    const x = chosen!;
+    const body: Record<string, boolean> = {};
+    if (secure !== x.https) body.https = secure;
+    if (record !== x.dns_by_hosty) body.dns = record;
+    if (record && (!x.dns_by_hosty || proxied !== (before ?? false))) body.proxied = proxied;
+    if (!Object.keys(body).length) return;
+    told(await api('PATCH', `${path}/${x.id}`, body));
+    if (body.dns !== undefined || body.proxied !== undefined) delete dns[x.id];
+    get<Dns>(`${path}/${x.id}`).then((r) => (dns[x.id] = r), () => {});
+    await load();
+  }
+  const told = (r: { not_ours: boolean }) => r.not_ours && say('This record is already at Cloudflare and points here. hosty did not create it, so it stays as it is.');
   const clean = $derived(host.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^\*\./, '').replace(/\/.*$/, ''));
   const zone = $derived(zones.find((z) => clean === z.name || clean.endsWith('.' + z.name)));
   let remove: Dialog;
@@ -40,7 +66,7 @@
 </script>
 
 <Frame title="Addresses" flush>
-  {#snippet actions()}{#if can.deploy}<button class="btn" onclick={() => { host = to = ''; add.open(); }}>Add domain</button>{/if}{/snippet}
+  {#snippet actions()}{#if can.deploy}<button class="btn" onclick={() => { chosen = undefined; host = to = ''; record = true; proxied = false; add.open(); }}>Add domain</button>{/if}{/snippet}
 <ul class="rows">
   {#each d.domains as x (x.id)}
     {const r = $derived(dns[x.id])}
@@ -55,14 +81,13 @@
           {:else if x.https}<Status kind="warn" text={r && !r.ok ? 'Waiting for DNS' : 'Getting certificate'} />
           {:else}<Status kind="dim" text="Without HTTPS" />{/if}
           {#if can.deploy}
-            {#if !x.https}<button class="btn" onclick={() => act(() => api('PATCH', `${path}/${x.id}`, { https: true }))}>Turn on HTTPS</button>{/if}
+            <button class="btn" aria-label="Edit {x.host}" onclick={() => change(x)}>Edit</button>
             <button class="btn" onclick={() => { chosen = x; remove.open(); }}>Remove</button>
           {/if}
         </div>
       </div>
       {#if x.dns_by_hosty}
-        <p class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.8125rem] text-dim">DNS record managed by hosty at Cloudflare{#if r?.proxied != null}, proxy {r.proxied ? 'on' : 'off'}
-          {#if can.create}<button class="link" onclick={() => act(async () => { await api('PATCH', `${path}/${x.id}`, { proxied: !r.proxied }); dns[x.id] = { ...r, proxied: !r.proxied }; }, 'Changed at Cloudflare')}>{r.proxied ? 'Turn off' : 'Turn on'}</button>{/if}{/if}</p>
+        <p class="mt-1 text-[0.8125rem] text-dim">DNS record managed by hosty at Cloudflare{#if r?.proxied != null}, proxy {r.proxied ? 'on' : 'off'}{/if}</p>
       {/if}
       {#if r?.ssl_mode === 'flexible'}
         <p class="strip">Cloudflare connects to this server without encryption (SSL mode "Flexible"), which causes endless redirects. Change it to "Full (strict)" in Cloudflare under SSL/TLS.</p>
@@ -90,16 +115,33 @@
 </ul>
 </Frame>
 
-<Dialog bind:this={add} title="Add domain" action="Add domain" onsubmit={async () => { await api('POST', path, { host, redirect_to: to, ...(zone ? { create_dns: record, proxied: record && proxied } : {}) }); await load(); }}>
+{#snippet cloudflare()}
+  {#if zones.length}
+    <label class="flex items-start justify-between gap-4">
+      <span>DNS record at Cloudflare<span class="hint block">{zone ? (record ? 'Points this domain to this server. hosty creates and removes it.' : chosen?.dns_by_hosty ? 'hosty removes the record, and the domain stops working.' : 'You add the record yourself.') : clean ? `${clean} is not in the connected Cloudflare account.` : 'Created for you when the domain is in the connected account.'}</span></span>
+      <input class="switch" type="checkbox" role="switch" disabled={!zone} bind:checked={() => record && !!zone, (v) => (record = v)} />
+    </label>
+    {#if zone && record}<label class="flex items-start justify-between gap-4">
+      <span>Cloudflare's proxy<span class="hint block">Hides the server's address, stops large attacks and shows visitor countries.</span></span>
+      <input class="switch" type="checkbox" role="switch" bind:checked={proxied} />
+    </label>{/if}
+  {/if}
+{/snippet}
+
+<Dialog bind:this={edit} title="Edit {chosen?.host}" action="Save" onsubmit={save}>
+  <label class="flex items-start justify-between gap-4">
+    <span>HTTPS<span class="hint block">Gets a certificate and sends visitors to the secure address.</span></span>
+    <input class="switch" type="checkbox" role="switch" bind:checked={secure} />
+  </label>
+  {@render cloudflare()}
+</Dialog>
+<Dialog bind:this={add} title="Add domain" action="Add domain" onsubmit={async () => { told(await api('POST', path, { host, redirect_to: to, ...(zone ? { create_dns: record, proxied: record && proxied } : {}) })); await load(); }}>
   <div class="field">
     <label for="host">Domain</label>
     <input class="input" id="host" required placeholder="www.example.com" autocapitalize="none" autocomplete="off" spellcheck="false" bind:value={host} />
     {#if zones.length}<p class="hint">At Cloudflare: {zones.slice(0, 6).map((z) => z.name).join(', ')}{zones.length > 6 ? ' and more' : ''}. Names such as *.{zones[0].name} work too.</p>{/if}
   </div>
-  {#if zone}
-    <label class="flex items-start gap-2.5"><input class="mt-0.5" type="checkbox" bind:checked={record} /><span>Create the DNS record at Cloudflare</span></label>
-    {#if record}<label class="flex items-start gap-2.5"><input class="mt-0.5" type="checkbox" bind:checked={proxied} /><span>Use Cloudflare's proxy<span class="hint block">Hides the server's address, stops large attacks and shows visitor countries.</span></span></label>{/if}
-  {/if}
+  {@render cloudflare()}
   {#if d.domains.some((x) => x.https && !x.redirect_to)}
     <div class="field">
       <label for="to">Visitors</label>
