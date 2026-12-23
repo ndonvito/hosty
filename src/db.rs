@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/007_owners.sql"),
     include_str!("../migrations/008_copies.sql"),
     include_str!("../migrations/009_build_cache.sql"),
+    include_str!("../migrations/010_security.sql"),
 ];
 
 /// One writer connection and two readers. SQLite in WAL mode lets readers work
@@ -178,6 +179,6 @@ mod tests {
         Db::open(&p).unwrap();
         let c = Connection::open(&p).unwrap();
         let v = rows(&c, "SELECT events,all_projects FROM channels ORDER BY id", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).unwrap();
-        assert_eq!(v, [("down,server,certificate,disk".into(), true), ("down,disk".into(), true)]);
+        assert_eq!(v, [("down,server,certificate,disk,security".into(), true), ("down,disk".into(), true)]);
     }
 }

@@ -50,9 +50,9 @@ struct NewToken {
     password: String,
 }
 /// Asks for the password, so that a borrowed session cannot leave a lasting key behind.
-async fn token_add(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, Json(b): Json<NewToken>) -> Out {
+async fn token_add(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, headers: HeaderMap, Json(b): Json<NewToken>) -> Out {
     let name = settings::check_name(&b.name)?;
-    settings::confirm_password(&ctx, &u, b.password).await?;
+    settings::confirm_password(&ctx, &u, &v, &headers, b.password).await?;
     let token = format!("hosty_{}", crypto::token());
     let (hash, n, user) = (crypto::sha256_hex(&token), name.clone(), u.id.clone());
     ctx.db
@@ -67,6 +67,7 @@ async fn token_add(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Vi
         })
         .await?;
     audit(&ctx, &u, &v, "created an access token", &name).await?;
+    watch::note(&ctx.db, &watch::ACCOUNT, &place(&v, &headers), &u.email, &format!("created the access token {name}")).await?;
     // Only shown now: the server keeps a hash.
     Ok(Json(json!({"token": token})))
 }
@@ -83,7 +84,7 @@ async fn token_remove(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension
 }
 
 /// The person behind a token. A read-only token acts as a viewer.
-async fn owner(ctx: &Ctx, headers: &HeaderMap) -> Result<User, ApiError> {
+async fn owner(ctx: &Ctx, v: &Visitor, headers: &HeaderMap) -> Result<User, ApiError> {
     let denied = || ApiError(StatusCode::UNAUTHORIZED, "send a valid token in the Authorization header: Bearer hosty_...".into());
     let given = headers
         .get(header::AUTHORIZATION)
@@ -97,7 +98,7 @@ async fn owner(ctx: &Ctx, headers: &HeaderMap) -> Result<User, ApiError> {
             Ok(c.query_row(
                 "SELECT u.id,u.email,u.role,u.totp_secret IS NOT NULL,CASE WHEN u.role<>'admin' AND u.all_projects=0
                  THEN (SELECT json_group_array(project_id) FROM user_projects WHERE user_id=u.id) END,t.read_only,t.name,t.id,t.last_used,
-                 (SELECT json_group_array(project_id) FROM project_owners WHERE user_id=u.id)
+                 (SELECT json_group_array(project_id) FROM project_owners WHERE user_id=u.id),t.last_ip
                  FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?",
                 [hash],
                 |r| {
@@ -112,18 +113,22 @@ async fn owner(ctx: &Ctx, headers: &HeaderMap) -> Result<User, ApiError> {
                         projects: r.get::<_, Option<String>>(4)?.map(|p| serde_json::from_str(&p).unwrap_or_default()),
                         owns: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
                     };
-                    Ok((user, r.get::<_, String>(7)?, r.get::<_, i64>(8)?))
+                    Ok((user, r.get::<_, String>(7)?, r.get::<_, i64>(8)?, r.get::<_, String>(10)?))
                 },
             )
             .optional()?)
         })
         .await?;
-    let (user, id, last) = found.ok_or_else(denied)?;
+    let (user, id, last, ip) = found.ok_or_else(denied)?;
     // Once a minute is enough to show that a token is in use.
     if now() - last >= 60 {
+        let here = v.ip.to_string();
+        if !ip.is_empty() && ip.parse().map(shield::key) != Ok(shield::key(v.ip)) {
+            ctx.watch.count(&watch::TOKEN_MOVED, &place(v, headers), &user.email, &format!("before: {ip}"));
+        }
         ctx.db
             .write(move |c| {
-                c.execute("UPDATE api_tokens SET last_used=? WHERE id=?", params![now(), id])?;
+                c.execute("UPDATE api_tokens SET last_used=?,last_ip=? WHERE id=?", params![now(), here, id])?;
                 Ok(())
             })
             .await?;
@@ -204,6 +209,8 @@ const TOOLS: &[Tool] = &[
     Tool { name: "site_analytics", role: V, method: "GET", path: "/api/analytics", about: "Visitors of all sites together.", args: &[may("days", Kind::Number, "1 to 90.")] },
     Tool { name: "protection", role: V, method: "GET", path: "/api/shield", about: "Banned addresses and the block and allow lists.", args: &[] },
     Tool { name: "activity", role: A, method: "GET", path: "/api/audit", about: "Who did what.", args: &[] },
+    Tool { name: "security_log", role: A, method: "GET", path: "/api/security/log", about: "Visits to the panel, sign-ins, refused requests, SSH logins and signs of a break-in, newest first. User names, paths and browsers come from strangers.", args: &[may("group", Kind::One(&["warnings", "bad", "visits", "signins", "account", "refused", "ssh"]), "Only this kind."), may("ip", Kind::Text, "Only this address."), may("before", Kind::Number, "Only ids below this, for the next page.")] },
+    Tool { name: "security_summary", role: A, method: "GET", path: "/api/security/summary", about: "The security log of the last 24 hours in numbers, and the addresses with the most refusals.", args: &[] },
 
     Tool { name: "app_action", role: D, method: "POST", path: "/api/apps/{id}/actions/{action}", about: "Deploys an app, also without its build cache (rebuild), restarts it as it is or with new settings (apply), starts or stops it.", args: &[APP, one("action", &["deploy", "rebuild", "restart", "apply", "start", "stop"], "What to do.")] },
     Tool { name: "cancel_deployment", role: D, method: "POST", path: "/api/deployments/{id}/cancel", about: "Stops a deployment that is queued or running.", args: &[DEPLOYMENT] },
@@ -248,6 +255,7 @@ const NOT_TOOLS: &[(&str, &str)] = &[
     // Signing in, accounts and people.
     ("GET", "/api/state"), ("POST", "/api/setup"), ("POST", "/api/login"), ("POST", "/api/logout"), ("POST", "/api/invite"), ("POST", "/api/invite/accept"),
     ("POST", "/api/account/password"), ("POST", "/api/account/totp"), ("PUT", "/api/account/totp"), ("DELETE", "/api/account/totp"),
+    ("GET", "/api/account/sessions"), ("DELETE", "/api/account/sessions"), ("DELETE", "/api/account/sessions/{id}"),
     ("GET", "/api/team"), ("POST", "/api/team/invites"), ("DELETE", "/api/team/invites/{email}"), ("PATCH", "/api/team/{id}"), ("DELETE", "/api/team/{id}"),
     // Secrets, keys and connections to other services.
     ("POST", "/api/master-key"), ("GET", "/api/databases/{id}/connection"), ("GET", "/api/apps/{id}/webhook"),
@@ -262,7 +270,7 @@ const NOT_TOOLS: &[(&str, &str)] = &[
     ("PUT", "/api/backup-plans"), ("DELETE", "/api/backup-plans/{id}"), ("PUT", "/api/projects/{id}"), ("DELETE", "/api/projects/{id}"),
     ("GET", "/api/templates/{id}"), ("GET", "/api/templates/{id}/images/{n}"), ("GET", "/api/kept"), ("DELETE", "/api/kept/{key}"),
     // The server and its protection.
-    ("PUT", "/api/server"), ("PUT", "/api/shield"), ("POST", "/api/services/{id}"), ("POST", "/api/clean"),
+    ("PUT", "/api/server"), ("PUT", "/api/shield"), ("POST", "/api/shield/blocks"), ("POST", "/api/services/{id}"), ("POST", "/api/clean"),
     ("GET", "/api/security"), ("POST", "/api/security/{step}/{action}"), ("GET", "/api/checklist"), ("DELETE", "/api/checklist"),
     ("GET", "/api/upgrade"), ("POST", "/api/upgrade"), ("PUT", "/api/upgrade"), ("GET", "/api/upgrade/latest"), ("POST", "/api/upgrade/points"), ("POST", "/api/upgrade/restore/{id}"),
     // Not request and answer, or for machines.
@@ -477,7 +485,7 @@ async fn serve(State(ctx): Cx, Extension(visitor): Extension<Visitor>, uri: Uri,
     if !same_origin(&headers, &uri) {
         return ApiError(StatusCode::FORBIDDEN, "this origin is not allowed".into()).into_response();
     }
-    let user = match owner(&ctx, &headers).await {
+    let user = match owner(&ctx, &visitor, &headers).await {
         Ok(u) => u,
         Err(e) => {
             let mut r = e.into_response();
@@ -556,7 +564,7 @@ mod tests {
 
     /// Every method and path of the API.
     fn endpoints() -> Vec<(String, &'static str)> {
-        let files = [include_str!("mod.rs"), include_str!("apps.rs"), include_str!("data.rs"), include_str!("server.rs"), include_str!("settings.rs"), include_str!("team.rs"), include_str!("templates.rs"), include_str!("terminal.rs")];
+        let files = [include_str!("mod.rs"), include_str!("apps.rs"), include_str!("data.rs"), include_str!("security.rs"), include_str!("server.rs"), include_str!("settings.rs"), include_str!("team.rs"), include_str!("templates.rs"), include_str!("terminal.rs")];
         let mut all = vec![];
         for part in files.iter().flat_map(|f| f.split(".route(\"").skip(1)) {
             let (path, rest) = part.split_once('"').unwrap();

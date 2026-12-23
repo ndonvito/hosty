@@ -87,8 +87,9 @@ async fn detail(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Ou
     let versions = databases::engine(&d.engine)?.versions;
     Ok(Json(json!({"database": d, "up": up, "project": project, "apps": apps, "versions": versions})))
 }
-async fn connection(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
+async fn connection(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, headers: HeaderMap, Path(id): Path<String>) -> Out {
     let d = load(&ctx, &u, &id).await?;
+    ctx.watch.count(&watch::SECRETS, &place(&v, &headers), &u.email, &format!("password of the database {}", d.name));
     Ok(Json(json!({
         "url": d.url(&ctx, false)?,
         "outside": d.url(&ctx, true).ok(),
@@ -185,11 +186,12 @@ async fn action(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     audit(&ctx, &u, &v, done, &d.name).await?;
     ok()
 }
-async fn logs(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
-    let c = load(&ctx, &u, &id).await?.container_id.context("the database is not ready yet")?;
+async fn logs(State(ctx): Cx, Viewer(u): Viewer, who: apps::Reader, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    let d = load(&ctx, &u, &id).await?;
+    let c = d.container_id.context("the database is not ready yet")?;
     let lines = ctx.docker.logs(&c, 300, true).map(|l| Event::default().data(l));
     let end = futures_util::stream::once(async { apps::the_end() });
-    Ok(apps::sse(&ctx, lines.chain(end)))
+    Ok(apps::sse(&ctx, who, d.project_id, lines.chain(end)))
 }
 async fn usage(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Out {
     let d = load(&ctx, &u, &id).await?;

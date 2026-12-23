@@ -26,6 +26,10 @@ pub async fn status(ctx: &Ctx) -> Result<Value> {
     ctx.db.set_setting("secured", if secured(&s) { "yes" } else { "no" }.into()).await?;
     Ok(s)
 }
+/// Who controls the server and which SSH keys open it, one per line.
+pub async fn keys() -> Result<String> {
+    run(None, &["keys"]).await
+}
 /// Whether the steps that everybody should take are done. fail2ban adds little
 /// once SSH only takes keys, and it needs memory.
 fn secured(s: &Value) -> bool {

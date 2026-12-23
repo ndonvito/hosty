@@ -21,6 +21,7 @@
   import Projects from './pages/Projects.svelte';
   import Protection from './pages/Protection.svelte';
   import Security from './pages/Security.svelte';
+  import SecurityLog from './pages/SecurityLog.svelte';
   import Settings from './pages/Settings.svelte';
 
   let ready = $state(false);
@@ -74,8 +75,8 @@
       ...(can.create ? [{ name: 'New app', note: '', href: '/new' }, { name: 'Templates', note: 'WordPress, n8n, Umami and more', href: '/templates' }, { name: 'New database', note: '', href: '/new-database' }] : []),
       { name: 'Analytics', note: 'Visitors of all sites', href: '/analytics' },
       ...(can.whole ? [{ name: 'Monitoring', note: 'What uses CPU, memory and disk', href: '/monitoring' }, { name: 'Protection', note: 'Blocked visitors', href: '/protection' }, { name: 'Server settings', note: 'Restart the server, hosty or Docker', href: '/settings' }, { name: 'Git connections', note: 'GitHub, GitLab', href: '/settings/git' }] : []),
-      ...(can.admin ? [{ name: 'Security', note: 'Firewall, updates, SSH keys, fail2ban', href: '/settings/security' }, { name: 'Backups', note: 'S3 storage and hosty itself', href: '/backups' }, { name: 'Upgrades', note: 'Restore points', href: '/settings/upgrades' }, { name: 'Cloudflare', note: 'DNS', href: '/settings/cloudflare' }, { name: 'Notifications', note: 'Discord, Slack, email and more', href: '/settings/notifications' }, { name: 'Team', note: 'Invite people', href: '/settings/team' }, { name: 'Activity', note: 'Who did what', href: '/settings/activity' }] : []),
-      { name: 'Account', note: 'Password and two-factor login', href: '/settings/account' },
+      ...(can.admin ? [{ name: 'Security', note: 'Firewall, updates, SSH keys, fail2ban', href: '/settings/security' }, { name: 'Security log', note: 'Visits, failed sign-ins, SSH logins, break-ins', href: '/settings/security-log' }, { name: 'Backups', note: 'S3 storage and hosty itself', href: '/backups' }, { name: 'Upgrades', note: 'Restore points', href: '/settings/upgrades' }, { name: 'Cloudflare', note: 'DNS', href: '/settings/cloudflare' }, { name: 'Notifications', note: 'Discord, Slack, email and more', href: '/settings/notifications' }, { name: 'Team', note: 'Invite people', href: '/settings/team' }, { name: 'Activity', note: 'Who did what', href: '/settings/activity' }] : []),
+      { name: 'Account', note: 'Password, two-factor login, signed-in browsers', href: '/settings/account' },
     ].filter((p) => (p.name + p.note).toLowerCase().includes(query.toLowerCase())),
   );
   function open(href: string) {
@@ -121,6 +122,7 @@
       {:else if parts[0] === 'backups'}<Backups />
       {:else if shared.path === '/settings/team'}<Team />
       {:else if shared.path === '/settings/security'}<Security />
+      {:else if shared.path === '/settings/security-log'}<SecurityLog />
       {:else if parts[0] === 'settings' && parts[1] === 'notifications'}<Notifications add={parts[2] ?? ''} />
       {:else if shared.path === '/settings/upgrades'}<Upgrades />
       {:else if shared.path === '/settings/activity'}<Activity />

@@ -19,12 +19,13 @@ pub enum Event {
     Disk,
     Server,
     News,
+    Security,
 }
 impl Event {
-    pub const ALL: [&'static str; 11] =
-        ["deploy_started", "deployed", "deploy_failed", "down", "certificate", "cron", "backup", "backup_done", "disk", "server", "news"];
+    pub const ALL: [&'static str; 12] =
+        ["deploy_started", "deployed", "deploy_failed", "down", "certificate", "cron", "backup", "backup_done", "disk", "server", "news", "security"];
     /// These never belong to a project.
-    pub const SERVER: [&'static str; 2] = ["server", "news"];
+    pub const SERVER: [&'static str; 3] = ["server", "news", "security"];
     fn id(self) -> &'static str {
         Self::ALL[self as usize]
     }
@@ -62,7 +63,7 @@ impl About {
     /// The project as (id, name), and the page to open.
     async fn find(&self, ctx: &Ctx, event: Event) -> Result<(Option<(String, String)>, String)> {
         let (from, id, page) = match self {
-            Self::Server => return Ok((None, if event == Event::Backup || event == Event::BackupDone { "/backups" } else { "/monitoring" }.into())),
+            Self::Server => return Ok((None, if event == Event::Backup || event == Event::BackupDone { "/backups" } else if event == Event::Security { "/settings/security-log" } else { "/monitoring" }.into())),
             Self::Upgrade => return Ok((None, "/settings/upgrades".into())),
             Self::App(i) => ("apps x WHERE x.id=?", i, if matches!(event, Event::Down) { "/logs" } else if event == Event::Cron { "/crons" } else if event == Event::Disk { "/storage" } else { "/deployments" }),
             Self::Database(i) => ("databases x WHERE x.id=?", i, if matches!(event, Event::Down) { "/logs" } else if event == Event::Disk { "/monitoring" } else { "/backups" }),
@@ -283,5 +284,6 @@ mod tests {
         assert_eq!(Event::News.id(), "news");
         assert_eq!(Event::Down.id(), "down");
         assert_eq!(Event::Disk.id(), "disk");
+        assert_eq!(Event::Security.id(), "security");
     }
 }

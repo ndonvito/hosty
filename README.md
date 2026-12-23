@@ -29,6 +29,7 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 - Messages to Discord, Slack, Telegram, email or your own webhook about deployments, outages, backups, cron jobs, certificates and the server. Each channel hears about everything, or only about the projects you choose.
 - Restart the server, hosty (with its proxy), Docker or fail2ban from the panel.
 - Limits against floods, form spam and scanners. fail2ban for SSH and the panel.
+- A security log: who opens the panel and from where, failed sign-ins, scanners, refused requests, SSH logins and new SSH keys, with a message when something looks like a break-in. See and end your own sign-ins.
 - Secure the server from the panel: firewall, automatic security updates, fail2ban, and SSH by key only. The SSH change undoes itself after 10 minutes unless you confirm that you can still log in.
 - Delete an app, a database or a whole project from its "…" menu, with or without its data. Data that you keep stays listed until you delete it. Only admins and the owners of a project can do this.
 - Beta versions, if you turn them on under Upgrades.
@@ -110,6 +111,9 @@ A restore point holds hosty, not your apps' data. Apps, databases and volumes ke
 
 What to know before you trust it with something important:
 
+- The security log keeps addresses and browsers for 90 days, on this server only, and only admins see them. Whoever becomes root can delete it, so let the warnings go to a channel outside the server.
+- Warnings about SSH come from the system's journal, once a minute; new SSH keys are looked for once an hour. This finds careless intruders, not somebody who hides from the system itself.
+- The panel bans scanners and slows down password guessing by address. An attack from many addresses still gets a few tries from each, so turn on two-factor login.
 - An access token is as powerful as your account, apart from what MCP does not offer. Logs and analytics hold text written by strangers, which may try to steer an assistant; use a read-only token unless it has to change things.
 - hosty runs as root, because controlling Docker is the same as being root. An admin of the panel owns the server.
 - A deployer can run code in containers and make the server fetch any Git address. Only admins can use Compose files, or run commands in Compose apps, because those can reach the server's own files.

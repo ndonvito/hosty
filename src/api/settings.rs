@@ -32,10 +32,13 @@ struct Password {
     current: String,
     new: String,
 }
-pub async fn confirm_password(ctx: &Ctx, user: &User, given: String) -> Result<(), ApiError> {
+/// Asks again before something that a borrowed session must not do.
+pub async fn confirm_password(ctx: &Ctx, user: &User, v: &Visitor, headers: &HeaderMap, given: String) -> Result<(), ApiError> {
     if given.len() > 200 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "that password is too long".into()));
     }
+    let from = place(v, headers);
+    may_try(ctx, v, &from, &user.email)?;
     let id = user.id.clone();
     let hash: String = ctx
         .db
@@ -46,14 +49,17 @@ pub async fn confirm_password(ctx: &Ctx, user: &User, given: String) -> Result<(
         .await
         .context("password check failed")?;
     if !good {
+        ctx.watch.count(&watch::PASSWORD_FAILED, &from, &user.email, "wrong password while signed in");
+        log_refusal(v);
         return Err(ApiError(StatusCode::FORBIDDEN, "your current password is not right".into()));
     }
+    ctx.logins.succeeded(v.ip);
     Ok(())
 }
 async fn password(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, headers: HeaderMap, Json(b): Json<Password>) -> Out {
     check_password(&b.new)?;
-    confirm_password(&ctx, &u, b.current).await?;
-    let hash = auth::hash_password(&b.new)?;
+    confirm_password(&ctx, &u, &v, &headers, b.current).await?;
+    let hash = hashed(&ctx, b.new).await?;
     let (id, keep) = (u.id.clone(), crypto::sha256_hex(cookie(&headers).unwrap_or_default()));
     ctx.db
         .write(move |c| {
@@ -63,8 +69,14 @@ async fn password(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Vis
             Ok(())
         })
         .await?;
-    audit(&ctx, &u, &v, "changed password", "").await?;
+    account(&ctx, &u, &v, &headers, "changed password").await?;
     ok()
+}
+
+/// For the activity and the security log.
+async fn account(ctx: &Ctx, u: &User, v: &Visitor, headers: &HeaderMap, what: &'static str) -> Result<()> {
+    audit(ctx, u, v, what, "").await?;
+    watch::note(&ctx.db, &watch::ACCOUNT, &place(v, headers), &u.email, what).await
 }
 
 async fn totp_start(State(ctx): Cx, Viewer(u): Viewer) -> Out {
@@ -86,26 +98,36 @@ async fn totp_start(State(ctx): Cx, Viewer(u): Viewer) -> Out {
 struct TotpEnable {
     sealed: String,
     code: String,
+    password: String,
 }
-async fn totp_enable(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, Json(b): Json<TotpEnable>) -> Out {
+async fn totp_enable(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, headers: HeaderMap, Json(b): Json<TotpEnable>) -> Out {
+    if u.totp {
+        return Err(ApiError(StatusCode::CONFLICT, "two-factor login is already on".into()));
+    }
+    // Otherwise somebody at an open browser could lock the owner out.
+    confirm_password(&ctx, &u, &v, &headers, b.password).await?;
     let secret = ctx.crypto.decrypt(&format!("totp-new:{}", u.id), &b.sealed)?;
     let step = auth::verify_totp(&secret, &b.code, 0).context("that code is not right")?;
     let (id, s) = (u.id.clone(), ctx.crypto.encrypt(&format!("totp:{}", u.id), &secret));
+    let keep = crypto::sha256_hex(cookie(&headers).unwrap_or_default());
     ctx.db
         .write(move |c| {
-            c.execute("UPDATE users SET totp_secret=?,totp_last_step=? WHERE id=?", params![s, step, id])?;
+            let n = c.execute("UPDATE users SET totp_secret=?,totp_last_step=? WHERE id=? AND totp_secret IS NULL", params![s, step, &id])?;
+            ensure!(n == 1, "two-factor login is already on");
+            // Whoever signed in with only the password has to come again with a code.
+            c.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", params![id, keep])?;
             Ok(())
         })
         .await?;
-    audit(&ctx, &u, &v, "turned on two-factor login", "").await?;
+    account(&ctx, &u, &v, &headers, "turned on two-factor login").await?;
     ok()
 }
 #[derive(Deserialize)]
 struct Confirm {
     password: String,
 }
-async fn totp_disable(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, Json(b): Json<Confirm>) -> Out {
-    confirm_password(&ctx, &u, b.password).await?;
+async fn totp_disable(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension<Visitor>, headers: HeaderMap, Json(b): Json<Confirm>) -> Out {
+    confirm_password(&ctx, &u, &v, &headers, b.password).await?;
     let id = u.id.clone();
     ctx.db
         .write(move |c| {
@@ -113,7 +135,8 @@ async fn totp_disable(State(ctx): Cx, Viewer(u): Viewer, Extension(v): Extension
             Ok(())
         })
         .await?;
-    audit(&ctx, &u, &v, "turned off two-factor login", "").await?;
+    account(&ctx, &u, &v, &headers, "turned off two-factor login").await?;
+    watch::warn(&ctx, &format!("totp {}", u.id), &format!("{} turned off two-factor login", u.email), &format!("From {}. If this was not you, change your password.", v.ip));
     ok()
 }
 
@@ -128,26 +151,29 @@ pub fn check_name(n: &str) -> Result<String> {
     ensure!(!n.is_empty() && n.chars().count() <= 60 && !n.chars().any(char::is_control), "enter a name of up to 60 characters");
     Ok(n.into())
 }
-async fn project_create(State(ctx): Cx, Admin(_): Admin, Json(b): Json<Name>) -> Out {
+async fn project_create(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(b): Json<Name>) -> Out {
     let name = check_name(&b.name)?;
     let id = crypto::id();
-    let i = id.clone();
+    let (i, n) = (id.clone(), name.clone());
     ctx.db
         .write(move |c| {
-            c.execute("INSERT INTO projects(id,name,created_at) VALUES (?,?,?)", params![i, name, now()])?;
+            c.execute("INSERT INTO projects(id,name,created_at) VALUES (?,?,?)", params![i, n, now()])?;
             Ok(())
         })
         .await?;
+    audit(&ctx, &u, &v, "created project", &name).await?;
     Ok(Json(json!({"id": id})))
 }
-async fn project_rename(State(ctx): Cx, Admin(_): Admin, Path(id): Path<String>, Json(b): Json<Name>) -> Out {
+async fn project_rename(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<Name>) -> Out {
     let name = check_name(&b.name)?;
+    let n = name.clone();
     ctx.db
         .write(move |c| {
-            c.execute("UPDATE projects SET name=? WHERE id=?", params![name, id])?;
+            c.execute("UPDATE projects SET name=? WHERE id=?", params![n, id])?;
             Ok(())
         })
         .await?;
+    audit(&ctx, &u, &v, "renamed project", &name).await?;
     ok()
 }
 /// The project for something new. Without any project, the first one is made.
@@ -304,13 +330,15 @@ struct Callback {
     code: String,
     state: String,
 }
-async fn github_callback(State(ctx): Cx, Admin(u): Admin, Query(q): Query<Callback>) -> Result<Redirect, ApiError> {
+async fn github_callback(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Query(q): Query<Callback>) -> Result<Redirect, ApiError> {
     let s = ctx.crypto.decrypt("github-state", &q.state).context("this link is not valid, start again")?;
     let (id, at) = s.split_once(':').context("this link is not valid")?;
     if id != u.id || now() - at.parse::<i64>().unwrap_or(0) > 3600 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "this link has expired, start again".into()));
     }
-    Ok(Redirect::to(&git::finish_github_app(&ctx, &q.code).await?))
+    let to = git::finish_github_app(&ctx, &q.code).await?;
+    audit(&ctx, &u, &v, "added Git connection", "GitHub App").await?;
+    Ok(Redirect::to(&to))
 }
 
 // --- Protection ---
@@ -322,26 +350,40 @@ async fn shield_get(State(ctx): Cx, Viewer(u): Viewer) -> Out {
         Some(s) => serde_json::from_str(&s).context("stored lists are damaged")?,
         None => Default::default(),
     };
+    // An address can be banned from the sites and from the panel.
+    let mut bans = ctx.shield.bans();
+    for b in ctx.gate.bans() {
+        if !bans.iter().any(|x| x.ip == b.ip) {
+            bans.push(b);
+        }
+    }
     Ok(Json(json!({
         "lists": lists,
-        "bans": ctx.shield.bans(),
-        "limited": ctx.shield.limited.load(Relaxed),
-        "blocked": ctx.shield.blocked.load(Relaxed),
+        "bans": bans,
+        "limited": ctx.shield.limited.load(Relaxed) + ctx.gate.limited.load(Relaxed),
+        "blocked": ctx.shield.blocked.load(Relaxed) + ctx.gate.blocked.load(Relaxed),
     })))
 }
 async fn shield_put(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(l): Json<shield::Lists>) -> Out {
     if let Some(bad) = l.allow.iter().chain(&l.block).find(|s| net::Cidr::parse(s).is_none()) {
         return Err(ApiError(StatusCode::BAD_REQUEST, format!("\"{bad}\" is not an address or range")));
     }
+    let has = |list: &[String]| list.iter().filter_map(|s| net::Cidr::parse(s)).any(|c| c.contains(v.ip));
+    if has(&l.block) && !has(&l.allow) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("the block list contains your own address, {}. You would lock yourself out", v.ip)));
+    }
     let s = serde_json::to_string(&l).context("invalid lists")?;
     ctx.db.set_setting("shield_lists", s).await?;
     ctx.shield.set_lists(&l);
+    ctx.gate.set_lists(&l);
     audit(&ctx, &u, &v, "changed protection lists", "").await?;
     ok()
 }
-async fn unban(State(ctx): Cx, Deployer(u): Deployer, Path(ip): Path<std::net::IpAddr>) -> Out {
+async fn unban(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(ip): Path<std::net::IpAddr>) -> Out {
     whole(&u)?;
     ctx.shield.unban(ip);
+    ctx.gate.unban(ip);
+    audit(&ctx, &u, &v, "let address in again", &ip.to_string()).await?;
     ok()
 }
 

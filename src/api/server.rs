@@ -152,9 +152,10 @@ async fn restore(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visito
 struct Confirm {
     password: String,
 }
-async fn master_key(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(b): Json<Confirm>) -> Out {
-    settings::confirm_password(&ctx, &u, b.password).await?;
+async fn master_key(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, headers: HeaderMap, Json(b): Json<Confirm>) -> Out {
+    settings::confirm_password(&ctx, &u, &v, &headers, b.password).await?;
     audit(&ctx, &u, &v, "viewed the master key", "").await?;
+    watch::note(&ctx.db, &watch::ACCOUNT, &place(&v, &headers), &u.email, "viewed the master key").await?;
     let k = std::fs::read_to_string(&ctx.cfg.key_file).context("cannot read the key")?;
     Ok(Json(json!({"key": k.trim(), "file": ctx.cfg.key_file.display().to_string()})))
 }

@@ -74,7 +74,7 @@ async fn run(ctx: &Ctx, s: &mut WebSocket, headers: &HeaderMap, container: &str,
             },
             // Signing out or losing access also closes open terminals.
             _ = check.tick() => {
-                let ok = signed_in(headers, None, ctx, Role::Deployer).await.is_ok_and(|u| u.may_see(project_id));
+                let ok = signed_in(headers, None, None, ctx, Role::Deployer).await.is_ok_and(|u| u.may_see(project_id));
                 ensure!(ok, "You are signed out.");
                 s.send(Message::Ping(Default::default())).await?;
             }

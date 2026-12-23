@@ -575,9 +575,9 @@ async fn input_is_checked() {
 /// Every route is either listed here or refuses people without access.
 const OPEN: &[&str] = &["/api/state", "/api/setup", "/api/login", "/api/logout", "/api/invite", "/api/invite/accept", "/api/hooks/github", "/api/hooks/app/{id}", "/api/health"];
 /// Answers for anybody signed in, but only about their own account or projects.
-const FILTERED: &[&str] = &["/api/overview", "/api/analytics", "/api/engines", "/api/templates", "/api/templates/{id}/images/{n}", "/api/git", "/api/account/password", "/api/account/totp", "/api/account/tokens", "/api/account/tokens/{id}"];
+const FILTERED: &[&str] = &["/api/overview", "/api/analytics", "/api/engines", "/api/templates", "/api/templates/{id}/images/{n}", "/api/git", "/api/account/password", "/api/account/totp", "/api/account/tokens", "/api/account/tokens/{id}", "/api/account/sessions", "/api/account/sessions/{id}"];
 fn all_routes() -> Vec<&'static str> {
-    [include_str!("mod.rs"), include_str!("apps.rs"), include_str!("data.rs"), include_str!("server.rs"), include_str!("settings.rs"), include_str!("team.rs"), include_str!("templates.rs"), include_str!("terminal.rs")]
+    [include_str!("mod.rs"), include_str!("apps.rs"), include_str!("data.rs"), include_str!("security.rs"), include_str!("server.rs"), include_str!("settings.rs"), include_str!("team.rs"), include_str!("templates.rs"), include_str!("terminal.rs")]
         .iter()
         .flat_map(|f| f.split(".route(\"").skip(1).filter_map(|r| r.split('"').next()))
         .collect()
@@ -617,7 +617,7 @@ async fn limited_people_reach_only_their_projects() {
             "project_id": hidden, "name": "X", "names": [], "image": "nginx:1", "engine": "postgres", "kind": "volume", "target": volume, "schedule": "0 3 * * *", "keep": 3,
             "command": "id", "host": "x.example.com", "mount_path": "/x", "database": database, "email": "z@example.com", "role": "viewer", "projects": null, "events": ["down"],
             "token": "x", "panel_domain": "x.example.com", "origin": "https://x.example.com", "url": "https://x.example.com/a/b", "password": "correct horse", "to": "x", "secret": "x",
-            "endpoint": "https://x.example.com", "region": "auto", "bucket": "x", "key": "x", "current": "correct horse", "new": "correct horse", "allow": [], "block": [],
+            "endpoint": "https://x.example.com", "region": "auto", "bucket": "x", "key": "x", "current": "correct horse", "new": "correct horse", "allow": [], "block": [], "ip": "1.2.3.4",
         });
         let mut tried = 0;
         for route in all_routes().into_iter().filter(|r| !OPEN.contains(r) && !FILTERED.contains(r)) {
@@ -1496,4 +1496,154 @@ async fn assistants_reach_the_api_with_a_token_and_no_further() {
     // Changing the password ends all tokens.
     s.ok("POST", "/api/account/password", json!({"current": "correct horse", "new": "battery staple"})).await;
     assert_eq!(send(&full, None, rpc("ping", json!({}))).await.0, 401);
+}
+
+/// A request from another address and browser, without touching the shared cookie.
+async fn from(s: &Server, ip: &str, agent: &str, method: &str, path: &str, cookie: &str, body: Value) -> (u16, String, HeaderMap) {
+    use tower::ServiceExt;
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-hosty", "1")
+        .header("user-agent", agent)
+        .header("cookie", cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    req.extensions_mut().insert(Visitor { ip: ip.parse().unwrap(), direct: true });
+    let r = s.ctx.router.get().unwrap().clone().oneshot(req).await.unwrap();
+    let (st, h) = (r.status().as_u16(), r.headers().clone());
+    let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    (st, String::from_utf8_lossy(&b).into_owned(), h)
+}
+async fn kinds(s: &Server, query: &str) -> Vec<(String, String, i64)> {
+    let v = s.ok("GET", &format!("/api/security/log{query}"), json!({})).await;
+    v["rows"].as_array().unwrap().iter().map(|r| (r["kind"].as_str().unwrap().into(), r["ip"].as_str().unwrap().into(), r["count"].as_i64().unwrap())).collect()
+}
+
+#[tokio::test]
+async fn the_security_log_shows_who_comes_and_who_is_refused() {
+    let s = Server::new().await;
+    let login = |p: &str| json!({"email": "me@example.com", "password": p});
+    for _ in 0..3 {
+        assert_eq!(from(&s, "7.7.7.7", "curl", "POST", "/api/login", "", login("wrong")).await.0, 401);
+    }
+    assert_eq!(from(&s, "7.7.7.7", "curl", "POST", "/api/login", "", json!({"email": "my secret password", "password": "x"})).await.0, 401);
+    assert_eq!(from(&s, "7.7.7.8", "curl", "GET", "/api/apps/x", "", json!({})).await.0, 401);
+    assert_eq!(from(&s, "7.7.7.8", "curl", "POST", "/api/hooks/app/x", "", json!({})).await.0, 403);
+    assert_eq!(from(&s, "7.7.7.7", "Firefox/1", "POST", "/api/login", "", login("correct horse")).await.0, 200);
+
+    let all = kinds(&s, "?ip=7.7.7.7").await;
+    assert!(all.contains(&("login_failed".into(), "7.7.7.7".into(), 3)) && all.contains(&("login_failed".into(), "7.7.7.7".into(), 1)), "{all:?}");
+    assert!(all.iter().any(|k| k.0 == "login_new"), "{all:?}");
+    let other = kinds(&s, "?ip=7.7.7.8").await;
+    assert!(other.iter().any(|k| k.0 == "no_session") && other.iter().any(|k| k.0 == "hook_failed"), "{other:?}");
+    assert!(kinds(&s, "?group=visits").await.iter().all(|k| k.0 == "visit"));
+    // What was typed into the wrong field is not kept.
+    assert!(!s.ok("GET", "/api/security/log", json!({})).await.to_string().contains("my secret"));
+    let sum = s.ok("GET", "/api/security/summary", json!({})).await;
+    assert!(sum["failed"] == 4 && sum["top"][0]["ip"] == "7.7.7.7", "{sum}");
+    // Things that count up stay one row; an hour of guessing is not a thousand lines.
+    from(&s, "7.7.7.7", "curl", "POST", "/api/login", "", login("wrong")).await;
+    assert!(kinds(&s, "?ip=7.7.7.7").await.contains(&("login_failed".into(), "7.7.7.7".into(), 4)));
+}
+
+#[tokio::test]
+async fn many_guesses_at_once_do_not_slip_through() {
+    let s = Server::new().await;
+    let all = futures_util::future::join_all((0..20).map(|_| from(&s, "7.7.7.7", "", "POST", "/api/login", "", json!({"email": "me@example.com", "password": "wrong"})))).await;
+    assert_eq!(all.iter().filter(|r| r.0 == 401).count(), 5);
+    // A borrowed session cannot guess the password either.
+    let cookie = s.cookie.lock().unwrap().clone();
+    let mut seen = vec![];
+    for _ in 0..7 {
+        seen.push(from(&s, "7.7.7.9", "", "POST", "/api/master-key", &cookie, json!({"password": "wrong"})).await.0);
+    }
+    assert_eq!(seen, [403, 403, 403, 403, 403, 429, 429]);
+}
+
+#[tokio::test]
+async fn scanners_and_blocked_addresses_do_not_reach_the_panel() {
+    let s = Server::new().await;
+    let cookie = s.cookie.lock().unwrap().clone();
+    // Pictures on another website cannot get a visitor banned.
+    for _ in 0..9 {
+        let mut req = axum::http::Request::get("/.env").header("sec-fetch-site", "cross-site").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(Visitor { ip: "7.7.7.5".parse().unwrap(), direct: true });
+        let r = tower::ServiceExt::oneshot(s.ctx.router.get().unwrap().clone(), req).await.unwrap();
+        assert_eq!(r.status(), 404);
+    }
+    assert!(s.ctx.gate.bans().is_empty());
+    for p in ["/wp-login.php", "/index.php", "/phpmyadmin/"] {
+        assert_eq!(from(&s, "7.7.7.7", "", "GET", p, "", json!({})).await.0, 404, "{p}");
+    }
+    assert_eq!(from(&s, "7.7.7.7", "", "GET", "/api/state", "", json!({})).await.0, 403, "banned");
+    assert_eq!(from(&s, "7.7.7.7", "", "GET", "/api/state", &cookie, json!({})).await.0, 200, "whoever is signed in stays");
+    assert!(kinds(&s, "?ip=7.7.7.7").await.iter().any(|k| k.0 == "banned"));
+    assert_eq!(s.ok("GET", "/api/shield", json!({})).await["bans"][0]["ip"], "7.7.7.7");
+    s.ok("DELETE", "/api/shield/bans/7.7.7.7", json!({})).await;
+    assert_eq!(from(&s, "7.7.7.7", "", "GET", "/api/state", "", json!({})).await.0, 200);
+
+    s.ok("POST", "/api/shield/blocks", json!({"ip": "7.7.7.7"})).await;
+    assert_eq!(from(&s, "7.7.7.7", "", "GET", "/api/state", &cookie, json!({})).await.0, 403);
+    // Nobody locks themselves out.
+    assert_eq!(s.call("POST", "/api/shield/blocks", json!({"ip": "192.0.2.1"})).await.0, 400);
+    assert_eq!(s.call("PUT", "/api/shield", json!({"allow": [], "block": ["192.0.2.0/24"]})).await.0, 400);
+    s.ok("PUT", "/api/shield", json!({"allow": ["192.0.2.1"], "block": ["192.0.2.0/24"]})).await;
+    let h = from(&s, "7.7.7.6", "", "GET", "/api/state", "", json!({})).await.2;
+    assert!(h.contains_key("strict-transport-security") && h.contains_key("permissions-policy"));
+}
+
+#[tokio::test]
+async fn sessions_can_be_seen_and_ended() {
+    let s = Server::new().await;
+    let r = from(&s, "7.7.7.7", "Firefox/1", "POST", "/api/login", "", json!({"email": "me@example.com", "password": "correct horse"})).await;
+    let other = r.2["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let list = s.ok("GET", "/api/account/sessions", json!({})).await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    let theirs = list.iter().find(|x| x["current"] == false).unwrap();
+    assert_eq!((&theirs["ip"], &theirs["agent"]), (&json!("7.7.7.7"), &json!("Firefox/1")));
+
+    // The same session in another browser is a sign that it was copied.
+    s.ctx.db.write(|c| Ok(c.execute("UPDATE sessions SET last_seen=last_seen-100", [])?)).await.unwrap();
+    assert_eq!(from(&s, "7.7.7.8", "curl/8", "GET", "/api/overview", &other, json!({})).await.0, 200);
+    assert_eq!(kinds(&s, "?group=bad").await[0].0, "session_changed");
+
+    s.ok("DELETE", &format!("/api/account/sessions/{}", theirs["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(from(&s, "7.7.7.8", "curl/8", "GET", "/api/overview", &other, json!({})).await.0, 401);
+    assert_eq!(s.call("DELETE", "/api/account/sessions/nope", json!({})).await.0, 404);
+    s.ok("DELETE", "/api/account/sessions", json!({})).await;
+    s.ok("GET", "/api/overview", json!({})).await;
+    // Nobody used it for two weeks.
+    s.ctx.db.write(|c| Ok(c.execute("UPDATE sessions SET last_seen=last_seen-15*86400", [])?)).await.unwrap();
+    assert_eq!(s.call("GET", "/api/overview", json!({})).await.0, 401);
+}
+
+#[tokio::test]
+async fn two_factor_login_cannot_be_taken_over() {
+    let s = Server::new().await;
+    let new = s.ok("POST", "/api/account/totp", json!({})).await;
+    let code = || auth::totp_now(new["secret"].as_str().unwrap());
+    let body = |p: &str| json!({"sealed": new["sealed"], "code": code(), "password": p});
+    let r = from(&s, "7.7.7.7", "", "POST", "/api/login", "", json!({"email": "me@example.com", "password": "correct horse"})).await;
+    let other = r.2["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    assert_eq!(s.call("PUT", "/api/account/totp", body("wrong")).await.0, 403);
+    s.ok("PUT", "/api/account/totp", body("correct horse")).await;
+    assert_eq!(s.call("PUT", "/api/account/totp", body("correct horse")).await.0, 409, "an old secret cannot replace the new one");
+    assert_eq!(from(&s, "7.7.7.7", "", "GET", "/api/overview", &other, json!({})).await.0, 401, "sign-ins without a code end");
+
+    let login = |code: &str| json!({"email": "me@example.com", "password": "correct horse", "code": code});
+    assert!(from(&s, "7.7.7.7", "", "POST", "/api/login", "", login("")).await.1.contains("code_needed"));
+    assert_eq!(from(&s, "7.7.7.7", "", "POST", "/api/login", "", login("000000")).await.0, 401);
+    assert_eq!(kinds(&s, "?group=bad").await[0].0, "code_failed");
+    // The same code at the same moment works once.
+    s.ctx.db.write(|c| Ok(c.execute("UPDATE users SET totp_last_step=0", [])?)).await.unwrap();
+    let c = code();
+    let both = futures_util::future::join_all((0..4).map(|i| {
+        let (s, l) = (&s, login(&c));
+        async move { from(s, &format!("8.8.4.{i}"), "", "POST", "/api/login", "", l).await.0 }
+    }))
+    .await;
+    assert_eq!(both.iter().filter(|x| **x == 200).count(), 1, "{both:?}");
 }

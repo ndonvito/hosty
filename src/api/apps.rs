@@ -457,8 +457,9 @@ async fn action(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
 
 // --- Variables ---
 
-async fn env_get(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
-    load(&ctx, &u, &id).await?;
+async fn env_get(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, headers: HeaderMap, Path(id): Path<String>) -> Out {
+    let app = load(&ctx, &u, &id).await?;
+    ctx.watch.count(&watch::SECRETS, &place(&v, &headers), &u.email, &format!("variables of {}", app.name));
     Ok(Json(json!(deploy::env(&ctx, &id).await?)))
 }
 async fn env_put(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Json(b): Json<BTreeMap<String, String>>) -> Out {
@@ -717,19 +718,41 @@ type KeepAliveStream = std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infalli
 pub fn the_end() -> Event {
     Event::default().event("end").data("end")
 }
-pub fn sse<S: Stream<Item = Event> + Send + 'static>(ctx: &Arc<Ctx>, s: S) -> impl IntoResponse + use<S> {
-    let s: KeepAliveStream = Box::pin(s.take_until(ctx.stopping.clone().cancelled_owned()).map(Ok));
+/// Also ends when the reader signs out or loses access to the project.
+pub struct Reader(Option<HeaderMap>);
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Reader {
+    type Rejection = Infallible;
+    async fn from_request_parts(p: &mut axum::http::request::Parts, _: &S) -> Result<Self, Infallible> {
+        // Assistants read for a few seconds only.
+        Ok(Self(p.extensions.get::<mcp::Agent>().is_none().then(|| p.headers.clone())))
+    }
+}
+pub fn sse<S: Stream<Item = Event> + Send + 'static>(ctx: &Arc<Ctx>, who: Reader, project: String, s: S) -> impl IntoResponse + use<S> {
+    let c = ctx.clone();
+    let over = async move {
+        let Some(headers) = who.0 else { return c.stopping.cancelled().await };
+        loop {
+            tokio::select! {
+                () = c.stopping.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+            if !signed_in(&headers, None, None, &c, Role::Viewer).await.is_ok_and(|u| u.may_see(&project)) {
+                return;
+            }
+        }
+    };
+    let s: KeepAliveStream = Box::pin(s.take_until(Box::pin(over)).map(Ok));
     let e: Events = Sse::new(s);
     e.keep_alive(KeepAlive::default())
 }
 
-async fn logs(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+async fn logs(State(ctx): Cx, Viewer(u): Viewer, who: Reader, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
     let app = load(&ctx, &u, &id).await?;
     let c = app.container_id.context("the app has not been deployed yet")?;
     let lines = ctx.docker.logs(&c, 300, true).map(|l| Event::default().data(if l.is_empty() { " " } else { &l }));
     // Tell the page that the container ended, so it can reconnect to the next.
     let end = futures_util::stream::once(async { the_end() });
-    Ok(sse(&ctx, lines.chain(end)))
+    Ok(sse(&ctx, who, app.project_id, lines.chain(end)))
 }
 
 async fn usage(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Out {
@@ -823,8 +846,10 @@ async fn cron_remove(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extens
     audit(&ctx, &u, &v, "removed cron job", &app.name).await?;
     ok()
 }
-async fn cron_run(State(ctx): Cx, Deployer(u): Deployer, Path((id, cid)): Path<(String, String)>) -> Out {
-    compose_needs_admin(&my_cron(&ctx, &u, &id, &cid).await?, &u)?;
+async fn cron_run(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path((id, cid)): Path<(String, String)>) -> Out {
+    let app = my_cron(&ctx, &u, &id, &cid).await?;
+    compose_needs_admin(&app, &u)?;
+    audit(&ctx, &u, &v, "ran cron job", &app.name).await?;
     tokio::spawn(async move {
         if let Err(e) = crate::scheduler::run_cron(&ctx, &cid).await {
             tracing::warn!("cron job failed: {e:#}");
@@ -873,8 +898,9 @@ async fn one_deployment(ctx: &Ctx, id: &str) -> Result<Value, ApiError> {
 }
 
 /// Follows a deployment's log file until the deployment ends.
-async fn deployment_log(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
-    my_deployment(&ctx, &u, &id).await?;
+async fn deployment_log(State(ctx): Cx, Viewer(u): Viewer, who: Reader, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    let d = my_deployment(&ctx, &u, &id).await?;
+    let project = load(&ctx, &u, d["app_id"].as_str().unwrap_or_default()).await?.project_id;
     let ctx2 = ctx.clone();
     let path = ctx.cfg.log_path(&id);
     struct Tail {
@@ -918,12 +944,13 @@ async fn deployment_log(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String
             }
         }
     });
-    Ok(sse(&ctx2, s))
+    Ok(sse(&ctx2, who, project, s))
 }
 
-async fn cancel(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
-    my_deployment(&ctx, &u, &id).await?;
+async fn cancel(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>) -> Out {
+    let d = my_deployment(&ctx, &u, &id).await?;
     deploy::cancel(&ctx, &id).await?;
+    audit(&ctx, &u, &v, "canceled deployment", d["app_id"].as_str().unwrap_or_default()).await?;
     ok()
 }
 async fn rollback(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>) -> Out {
@@ -939,8 +966,9 @@ async fn rollback(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension
 
 // --- Webhooks ---
 
-async fn webhook_info(State(ctx): Cx, Deployer(u): Deployer, Path(id): Path<String>) -> Out {
+async fn webhook_info(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, headers: HeaderMap, Path(id): Path<String>) -> Out {
     let app = load(&ctx, &u, &id).await?;
+    ctx.watch.count(&watch::SECRETS, &place(&v, &headers), &u.email, &format!("webhook of {}", app.name));
     let panel = ctx.db.setting("panel_domain").await?.filter(|p| ctx.certs.has(p));
     let base = panel.map_or_else(|| format!("http://{}", ctx.cfg.public_ip), |p| format!("https://{p}"));
     Ok(Json(json!({"url": format!("{base}/api/hooks/app/{id}"), "secret": app.webhook_secret})))

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Sessions from '../lib/Sessions.svelte';
   import Tokens from '../lib/Tokens.svelte';
   import { api, get, type Dns, type GitSource } from '../lib/api';
   import Dialog from '../lib/Dialog.svelte';
@@ -57,20 +58,23 @@
   let totp = $state<{ secret: string; svg: string; sealed: string } | null>(null);
   let code = $state('');
   let off: Dialog;
+  let signedIn = $state<Sessions>();
   let password = $state('');
   const image = $derived(totp ? 'data:image/svg+xml;utf8,' + encodeURIComponent(totp.svg) : '');
 </script>
 
 {#snippet second()}
   {#if shared.user?.totp}<button class="btn" onclick={() => { password = ''; off.open(); }}>Turn off</button>
-  {:else}<button class="btn" onclick={() => attempt(async () => (totp = await api('POST', '/account/totp')))}>Set up</button>{/if}
+  {:else}<button class="btn" onclick={() => attempt(async () => (password = '', totp = await api('POST', '/account/totp')))}>Set up</button>{/if}
 {/snippet}
 {#snippet scan()}
-  <form class="flex max-w-md flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/account/totp', { sealed: totp?.sealed, code }); if (shared.user) shared.user.totp = true; totp = null; code = ''; }, 'Two-factor login is on'); }}>
+  <form class="flex max-w-md flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/account/totp', { sealed: totp?.sealed, code, password }); if (shared.user) shared.user.totp = true; totp = null; code = password = ''; await signedIn?.load(); }, 'Two-factor login is on. Other devices were signed out.'); }}>
     <p>Scan this with your authenticator app, then enter the code it shows.</p>
     <img src={image} alt="QR code for your authenticator app" class="w-52 rounded-md border border-line bg-white p-2" />
     <p class="hint">Cannot scan? Enter this key: <span class="font-mono wrap-anywhere">{totp!.secret}</span></p>
     <div class="field"><label for="code">Code</label><input class="input font-mono" id="code" required inputmode="numeric" autocomplete="one-time-code" pattern="\d{'{6}'}" maxlength="6" bind:value={code} /></div>
+    <input class="hidden" type="email" autocomplete="username" value={shared.user?.email} readonly />
+    <div class="field"><label for="tp">Your password</label><input class="input" id="tp" type="password" required autocomplete="current-password" bind:value={password} /></div>
     <div><button class="btn btn-main">Turn on</button></div>
   </form>
 {/snippet}
@@ -127,7 +131,7 @@
   </Frame>
   <Frame title="Password">
   {#snippet actions()}<button class="btn btn-main" form="password">Change password</button>{/snippet}
-  <form id="password" class="flex max-w-md flex-col gap-5" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('POST', '/account/password', { current, new: next }); current = next = ''; }, 'Password changed. Other devices were signed out.'); }}>
+  <form id="password" class="flex max-w-md flex-col gap-5" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('POST', '/account/password', { current, new: next }); current = next = ''; await signedIn?.load(); }, 'Password changed. Other devices were signed out.'); }}>
     <input class="hidden" type="email" autocomplete="username" value={shared.user?.email} readonly />
     <div class="field"><label for="cur">Current password</label><input class="input" id="cur" type="password" required autocomplete="current-password" bind:value={current} /></div>
     <div class="field"><label for="new">New password</label><input class="input" id="new" type="password" required minlength="10" autocomplete="new-password" bind:value={next} /><p class="hint">At least 10 characters.</p></div>
@@ -135,6 +139,7 @@
   </Frame>
   <Frame title="Two-factor login" sub={shared.user?.totp ? 'On. Signing in needs a code from your authenticator app.' : 'Adds a code from your phone to the password.'}
     actions={totp && !shared.user?.totp ? undefined : second} children={totp && !shared.user?.totp ? scan : undefined} />
+  <Sessions bind:this={signedIn} />
   <Tokens />
 </Page>
 {:else if server}

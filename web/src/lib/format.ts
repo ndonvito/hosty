@@ -75,4 +75,13 @@ export function every(schedule: string): string {
   if (week === '*' && /^\d+$/.test(day)) return `On day ${day} of every month ${at}`;
   return schedule;
 }
+/** The browser and system behind a User-Agent header, as far as it can be told. */
+export function browser(agent: string): string {
+  if (!agent) return 'Unknown browser';
+  const first = (all: [RegExp, string][]) => all.find(([r]) => r.test(agent))?.[1];
+  const name = first([[/Edg/, 'Edge'], [/OPR\//, 'Opera'], [/Firefox\/|FxiOS/, 'Firefox'], [/Chrome\/|CriOS/, 'Chrome'], [/Safari\//, 'Safari']]);
+  const system = first([[/iPhone|iPad/, 'iOS'], [/Android/, 'Android'], [/Windows/, 'Windows'], [/Mac OS X/, 'macOS'], [/Linux/, 'Linux']]);
+  // Programs name themselves at the start, such as curl/8.5.
+  return name ? (system ? `${name} on ${system}` : name) : agent.split(/[\s/]/)[0].slice(0, 30);
+}
 export const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;

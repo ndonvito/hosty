@@ -91,7 +91,11 @@ pub struct Shield {
     rules: ArcSwap<Rules>,
     pub limited: AtomicU64,
     pub blocked: AtomicU64,
+    /// New bans that the security log does not know yet.
+    fresh: Mutex<Vec<Banned>>,
 }
+/// (address, reason, seconds)
+pub type Banned = (IpAddr, &'static str, u64);
 
 pub struct Connection(Arc<Shield>, IpAddr);
 impl Drop for Connection {
@@ -133,6 +137,17 @@ fn is_probe(path: &str) -> bool {
         || p.ends_with(".sql")
         || p.ends_with(".bak")
 }
+/// Pages of other software that the panel certainly does not have. Its own pages
+/// are all below a few known names, such as /templates/phpmyadmin.
+pub fn is_panel_probe(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    if ["/api/", "/apps/", "/databases/", "/templates/", "/settings/", "/assets/"].iter().any(|x| p.starts_with(x)) {
+        return is_secret_file(path);
+    }
+    is_secret_file(path)
+        || is_probe(path)
+        || [".php", ".asp", ".aspx", ".jsp", ".cgi", ".sql", ".bak", ".env", ".yml", ".zip", ".tar.gz"].iter().any(|x| p.ends_with(x))
+}
 fn is_form(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     [
@@ -160,7 +175,11 @@ impl Shield {
             rules: ArcSwap::default(),
             limited: AtomicU64::new(0),
             blocked: AtomicU64::new(0),
+            fresh: Mutex::default(),
         }
+    }
+    pub fn take_fresh(&self) -> Vec<Banned> {
+        std::mem::take(&mut *self.fresh.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn set_lists(&self, l: &Lists) {
@@ -209,6 +228,22 @@ impl Shield {
         }))
     }
 
+    /// Like `with`, and notes when this leads to a ban.
+    fn judge<T>(&self, ip: IpAddr, f: impl FnOnce(&mut Entry) -> T) -> T {
+        let (out, ban) = self.with(ip, |e| {
+            let before = e.until;
+            let out = f(e);
+            (out, e.until.filter(|_| e.until != before).map(|u| (ip, e.reason, u.duration_since(Instant::now()).as_secs() + 1)))
+        });
+        if let Some(b) = ban {
+            let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
+            if fresh.len() < 500 {
+                fresh.push(b);
+            }
+        }
+        out
+    }
+
     fn strike(e: &mut Entry, weight: f32, reason: &'static str) {
         e.strikes += weight;
         if e.strikes >= 10. {
@@ -247,7 +282,7 @@ impl Shield {
         }
         let ((rate, burst), (form_rate, form_burst)) = preset.limits();
         let post = method == "POST" && is_form(path);
-        self.with(ip, |e| {
+        self.judge(ip, |e| {
             let now = Instant::now();
             if let Some(u) = e.until {
                 if u > now {
@@ -286,8 +321,21 @@ impl Shield {
     /// Called with the app's answer, to recognise scanners.
     pub fn observe(&self, ip: IpAddr, preset: Preset, path: &str, status: u16) {
         if preset != Preset::Off && matches!(status, 403 | 404) && is_probe(path) {
-            self.with(ip, |e| Self::strike(e, 2.5, "scanning for vulnerabilities"));
+            self.judge(ip, |e| Self::strike(e, 2.5, "scanning for vulnerabilities"));
         }
+    }
+    /// Somebody asked the panel for a page of other software.
+    pub fn probed(&self, ip: IpAddr) {
+        let rules = self.rules.load();
+        if !ip.is_loopback() && !rules.allow.iter().any(|c| c.contains(ip)) {
+            self.judge(ip, |e| Self::strike(e, 3.5, "scanning for vulnerabilities"));
+        }
+    }
+
+    /// A signed-in person was too fast: let them go on, and hold nothing against
+    /// others who share their address.
+    pub fn trust(&self, ip: IpAddr) {
+        self.with(ip, |e| (e.all, e.strikes) = (80., 0.));
     }
 
     /// Admits a TCP connection, or None when this address holds too many.
@@ -367,6 +415,26 @@ mod tests {
         assert!(matches!(c("4.4.4.4"), Verdict::Banned(_)));
         assert_eq!(s.check(ip("5.5.5.5"), Preset::Standard, "GET", "/.env", ""), Verdict::Blocked);
         assert_eq!(s.check(ip("5.5.5.5"), Preset::Standard, "GET", "/.well-known/x", ""), Verdict::Allow);
+    }
+    #[test]
+    fn the_panel_knows_its_own_pages() {
+        for p in ["/wp-login.php", "/.env", "/.git/config", "/index.php", "/phpmyadmin/", "/apps/.env", "/backup.sql"] {
+            assert!(is_panel_probe(p), "{p}");
+        }
+        for p in ["/", "/apps/1/logs", "/templates/phpmyadmin", "/settings/security", "/api/apps/1/env", "/api/templates/wordpress", "/favicon.svg", "/robots.txt", "/invite", "/mcp"] {
+            assert!(!is_panel_probe(p), "{p}");
+        }
+    }
+    #[test]
+    fn new_bans_are_told_once() {
+        let s = Shield::new();
+        (0..4).for_each(|_| s.probed(ip("3.3.3.3")));
+        let b = s.take_fresh();
+        assert!(b.len() == 1 && b[0].0 == ip("3.3.3.3") && b[0].2 >= 599, "{b:?}");
+        s.check(ip("3.3.3.3"), Preset::Standard, "GET", "/", "");
+        assert!(s.take_fresh().is_empty());
+        (0..9).for_each(|_| s.probed(ip("127.0.0.1")));
+        assert!(s.bans().len() == 1);
     }
     #[test]
     fn form_spam_is_slowed_but_api_posts_are_not() {

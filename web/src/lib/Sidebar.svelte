@@ -27,6 +27,7 @@
   import Search from '@lucide/svelte/icons/search';
   import Settings from '@lucide/svelte/icons/settings';
   import Shield from '@lucide/svelte/icons/shield';
+  import ShieldAlert from '@lucide/svelte/icons/shield-alert';
   import ShieldCheck from '@lucide/svelte/icons/shield-check';
   import Sliders from '@lucide/svelte/icons/sliders-horizontal';
   import Terminal from '@lucide/svelte/icons/terminal';
@@ -65,7 +66,7 @@
         ]],
         ['Manage', [
           ...some(can.whole, ['/settings', 'Server settings', Settings]),
-          ...some(can.admin, ['/settings/security', 'Security', ShieldCheck], ['/settings/upgrades', 'Upgrades', History], ['/settings/notifications', 'Notifications', Bell], ['/settings/team', 'Team', Users], ['/settings/activity', 'Activity', Activity]),
+          ...some(can.admin, ['/settings/security', 'Security', ShieldCheck], ['/settings/security-log', 'Security log', ShieldAlert], ['/settings/upgrades', 'Upgrades', History], ['/settings/notifications', 'Notifications', Bell], ['/settings/team', 'Team', Users], ['/settings/activity', 'Activity', Activity]),
           ['/settings/account', 'Account', User],
         ]],
       ].filter((g): g is [string, Item[]] => g[1].length > 0);

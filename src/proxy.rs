@@ -312,6 +312,16 @@ fn slow_down(status: StatusCode, secs: u64) -> Response<Body> {
     r
 }
 
+/// What somebody sees whom the shield does not let through.
+pub fn refusal(v: &Verdict) -> Option<Response<Body>> {
+    match v {
+        Verdict::Allow => None,
+        Verdict::Slow(s) => Some(slow_down(StatusCode::TOO_MANY_REQUESTS, *s)),
+        Verdict::Banned(s) => Some(slow_down(StatusCode::FORBIDDEN, *s)),
+        Verdict::Blocked => Some(page(StatusCode::FORBIDDEN, "Not allowed", "This site does not answer requests like this one.")),
+    }
+}
+
 async fn panel(ctx: &Ctx, req: Request<Incoming>, visitor: Visitor) -> Response<Body> {
     let Some(router) = ctx.router.get() else {
         return page(StatusCode::SERVICE_UNAVAILABLE, "Starting", "Hosty is starting.");
@@ -392,13 +402,8 @@ async fn handle(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: IpAddr, entry: Ent
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            match ctx.shield.check(ip, app.preset, req.method().as_str(), path, ua) {
-                Verdict::Allow => {}
-                Verdict::Slow(s) => return slow_down(StatusCode::TOO_MANY_REQUESTS, s),
-                Verdict::Banned(s) => return slow_down(StatusCode::FORBIDDEN, s),
-                Verdict::Blocked => {
-                    return page(StatusCode::FORBIDDEN, "Not allowed", "This site does not answer requests like this one.");
-                }
+            if let Some(no) = refusal(&ctx.shield.check(ip, app.preset, req.method().as_str(), path, ua)) {
+                return no;
             }
             let (path, agent) = (path.to_owned(), ua.to_owned());
             let text = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();

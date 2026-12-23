@@ -29,9 +29,10 @@
     ['backup_done', 'A backup was made'],
     ['disk', 'An app or database uses more disk space than you allowed'],
     ['server', 'The server needs attention: disk, memory, failed upgrades', true],
+    ['security', 'Somebody may be breaking in: new addresses, guessed passwords, new SSH keys', true],
     ['news', 'The server restarted, hosty was upgraded, or a new version is out', true],
   ];
-  const usual = ['deployed', 'deploy_failed', 'down', 'certificate', 'backup', 'disk', 'server', 'news'];
+  const usual = ['deployed', 'deploy_failed', 'down', 'certificate', 'backup', 'disk', 'server', 'security', 'news'];
   /** Mail services with their server. `user`: the name is the same for everybody. */
   const mail: { name: string; smtp: string; user?: string; hint: string }[] = [
     { name: 'Other', smtp: '', hint: 'Your mail provider lists its server under SMTP or outgoing mail.' },

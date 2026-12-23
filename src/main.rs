@@ -27,6 +27,7 @@ mod services;
 mod shield;
 mod stats;
 mod upgrade;
+mod watch;
 
 use anyhow::{Context, Result};
 use std::{
@@ -57,6 +58,9 @@ pub struct Ctx {
     pub web: reqwest::Client,
     pub certs: Arc<certs::CertStore>,
     pub shield: Arc<shield::Shield>,
+    /// The same for the panel. Kept apart, so a ban on a site never locks the owner out.
+    pub gate: Arc<shield::Shield>,
+    pub watch: watch::Watch,
     pub stats: stats::Stats,
     pub copies: copies::Copies,
     pub logins: auth::LoginGuard,
@@ -106,6 +110,8 @@ impl Ctx {
             stats: Default::default(),
             copies: copies::Copies::new(&cfg.data_dir),
             shield: Arc::new(shield::Shield::new()),
+            gate: Arc::new(shield::Shield::new()),
+            watch: Default::default(),
             logins: Default::default(),
             hashing: tokio::sync::Semaphore::new(2),
             build_slot: tokio::sync::Semaphore::new(1),
@@ -210,7 +216,9 @@ async fn serve() -> Result<()> {
     _ = ctx.router.set(api::router(ctx.clone()));
     api::ensure_setup_token(&ctx).await?;
     if let Some(l) = ctx.db.setting("shield_lists").await? {
-        ctx.shield.set_lists(&serde_json::from_str(&l)?);
+        let l = serde_json::from_str(&l)?;
+        ctx.shield.set_lists(&l);
+        ctx.gate.set_lists(&l);
     }
     upgrade::check_key(&ctx).await?;
     ctx.certs.reload(&ctx).await?;
@@ -234,6 +242,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(deploy::watch(ctx.clone()));
     tokio::spawn(certs::run(ctx.clone()));
     tokio::spawn(scheduler::run(ctx.clone()));
+    tokio::spawn(watch::run(ctx.clone()));
 
     #[cfg(unix)]
     {
@@ -252,6 +261,7 @@ async fn serve() -> Result<()> {
     ctx.stopping.cancel();
     let done = ctx.connections.acquire_many(MAX_CONNECTIONS as u32);
     _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+    watch::flush(&ctx).await?;
     ctx.stats.flush(&ctx).await
 }
 
@@ -271,6 +281,7 @@ async fn reset_password(email: String) -> Result<()> {
         })
         .await?;
     anyhow::ensure!(n == 1, "there is no user {email}");
+    watch::note(&db, &watch::ACCOUNT, &Default::default(), &email, "password reset in the terminal, two-factor login off").await?;
     println!("New password for {email}: {password}\nTwo-factor login is off. Change both in the panel.");
     Ok(())
 }

@@ -68,6 +68,22 @@ admins() {
   done < <(getent passwd)
 }
 
+# The same people, and every key that opens an account, by its fingerprint:
+#   admin root
+#   key root SHA256:... me@laptop
+# hosty compares this with an hour ago, and warns about anything new.
+keys() {
+  local user home shell f
+  admins | awk '{print "admin " $1}'
+  while IFS=: read -r user _ _ _ _ home shell; do
+    [[ $shell != */nologin && $shell != */false ]] || continue
+    for f in "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2"; do
+      [[ -f $f ]] || continue
+      ssh-keygen -lf "$f" 2>/dev/null | awk -v u="$user" '{$1 = ""; $NF = ""; sub(/^ +/, ""); sub(/ +$/, ""); print "key " u " " $0}' || true
+    done
+  done < <(getent passwd)
+}
+
 # Programs that the firewall would cut off from the internet, as JSON.
 # Containers are not among them: Docker opens their ports past the firewall.
 would_close() {
@@ -192,7 +208,8 @@ ssh_login() {
 [[ $EUID -eq 0 ]] || die "run this with sudo"
 case "${1:-} ${2:-}" in
   "status ") status ;;
+  "keys ") keys ;;
   "firewall on" | "firewall off" | "updates on" | "updates off" | "fail2ban on" | "fail2ban off") "$1" "$2" ;;
   "ssh on" | "ssh off" | "ssh keep") ssh_login "$2" ;;
-  *) die "usage: harden status | firewall|updates|fail2ban on|off | ssh on|keep|off" ;;
+  *) die "usage: harden status | keys | firewall|updates|fail2ban on|off | ssh on|keep|off" ;;
 esac

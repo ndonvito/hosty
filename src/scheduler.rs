@@ -1,11 +1,11 @@
 //! Everything that happens on a clock: samples, cron jobs, backups, alerts and
 //! cleaning up.
 use crate::{
-    Ctx, backups, cron,
+    Ctx, auth, backups, cron,
     db::{self, now},
     disk, git, harden, monitor,
     notify::{self, About, Event, Level},
-    stats, upgrade,
+    stats, upgrade, watch,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
@@ -331,7 +331,8 @@ async fn tidy(ctx: &Arc<Ctx>) -> Result<()> {
         .db
         .write(|c| {
             c.execute("DELETE FROM metrics WHERE at<?", [now() - KEEP_METRICS])?;
-            c.execute("DELETE FROM sessions WHERE expires_at<?", [now()])?;
+            c.execute("DELETE FROM sessions WHERE expires_at<? OR last_seen<?", [now(), now() - auth::IDLE_DAYS * 86400])?;
+            watch::tidy(c)?;
             c.execute("DELETE FROM invites WHERE expires_at<?", [now()])?;
             c.execute("DELETE FROM gone_hosts WHERE at<?", [now() - 365 * 86400])?;
             // Certificates of deleted apps stay until they expire.

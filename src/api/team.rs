@@ -146,26 +146,26 @@ async fn remove(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor
 struct Token {
     token: String,
 }
-fn slow(ctx: &Ctx, v: &Visitor) -> Result<(), ApiError> {
-    match ctx.logins.retry_after(v.ip) {
-        Some(s) => Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("too many attempts, wait {s} seconds"))),
-        None => Ok(()),
-    }
-}
 type Found = (String, String, String, String);
 fn find(c: &rusqlite::Connection, token: &str) -> Result<Option<Found>> {
     Ok(c.query_row("SELECT email,role,projects,owns FROM invites WHERE token_hash=? AND expires_at>?", params![crypto::sha256_hex(token), now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?)
 }
 const GONE: &str = "this invitation has expired or was already used. Ask for a new one.";
-async fn look(State(ctx): Cx, Extension(v): Extension<Visitor>, Json(b): Json<Token>) -> Out {
-    slow(&ctx, &v)?;
+fn unknown(ctx: &Ctx, v: &Visitor, from: &auth::Place) -> ApiError {
+    ctx.watch.count(&watch::INVITE_FAILED, from, "", "unknown or expired invitation");
+    log_refusal(v);
+    ApiError(StatusCode::NOT_FOUND, GONE.into())
+}
+async fn look(State(ctx): Cx, Extension(v): Extension<Visitor>, headers: HeaderMap, Json(b): Json<Token>) -> Out {
+    let from = place(&v, &headers);
+    may_try(&ctx, &v, &from, "")?;
     match ctx.db.read(move |c| find(c, &b.token)).await? {
-        Some((email, role, ..)) => Ok(Json(json!({"email": email, "role": role}))),
-        None => {
-            ctx.logins.failed(v.ip);
-            Err(ApiError(StatusCode::NOT_FOUND, GONE.into()))
+        Some((email, role, ..)) => {
+            ctx.logins.undo(v.ip);
+            Ok(Json(json!({"email": email, "role": role})))
         }
+        None => Err(unknown(&ctx, &v, &from)),
     }
 }
 #[derive(Deserialize)]
@@ -173,29 +173,29 @@ struct Accept {
     token: String,
     password: String,
 }
-async fn accept(State(ctx): Cx, Extension(v): Extension<Visitor>, Json(b): Json<Accept>) -> Result<Response, ApiError> {
-    slow(&ctx, &v)?;
+async fn accept(State(ctx): Cx, Extension(v): Extension<Visitor>, headers: HeaderMap, Json(b): Json<Accept>) -> Result<Response, ApiError> {
     check_password(&b.password)?;
+    let from = place(&v, &headers);
+    may_try(&ctx, &v, &from, "")?;
     let t = b.token.clone();
     if ctx.db.read(move |c| find(c, &t)).await?.is_none() {
-        ctx.logins.failed(v.ip);
-        return Err(ApiError(StatusCode::NOT_FOUND, GONE.into()));
+        return Err(unknown(&ctx, &v, &from));
     }
-    let hash = {
-        let _slot = ctx.hashing.acquire().await.context("shutting down")?;
-        tokio::task::spawn_blocking(move || auth::hash_password(&b.password)).await.context("cannot store the password")??
-    };
-    let session = ctx
+    ctx.logins.undo(v.ip);
+    let hash = hashed(&ctx, b.password).await?;
+    let p = from.clone();
+    let (session, email) = ctx
         .db
         .write(move |c| {
             let (email, role, projects, owns) = find(c, &b.token)?.context(GONE)?;
             c.execute("DELETE FROM invites WHERE email=?", [&email])?;
             let id = crypto::id();
-            c.execute("INSERT INTO users(id,email,password_hash,role,created_at) VALUES (?,?,?,?,?)", params![id, email, hash, role, now()])?;
+            c.execute("INSERT INTO users(id,email,password_hash,role,created_at) VALUES (?,?,?,?,?)", params![id, &email, hash, role, now()])?;
             let projects: Option<Vec<String>> = if projects.is_empty() { None } else { Some(serde_json::from_str(&projects)?) };
             set_projects(c, &id, projects.as_deref(), &serde_json::from_str::<Vec<String>>(&owns)?)?;
-            auth::create_session(c, &id)
+            Ok((auth::create_session(c, &id, &p)?, email))
         })
         .await?;
+    watch::note(&ctx.db, &watch::INVITE, &from, &email, "accepted an invitation").await?;
     Ok((set_cookie(&session, auth::SESSION_DAYS * 86400), Json(json!({"ok": true}))).into_response())
 }

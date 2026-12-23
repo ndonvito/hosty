@@ -107,6 +107,35 @@ pub fn inside(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+type Links = Vec<(PathBuf, PathBuf)>;
+/// Removes the links that lead out of the checkout, and returns them.
+fn take_links(root: &Path) -> Result<Links> {
+    let root = root.canonicalize()?;
+    let (mut away, mut todo) = (Links::new(), vec![root.clone()]);
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let e = e?;
+            let kind = e.file_type()?;
+            if kind.is_dir() {
+                todo.push(e.path());
+            } else if kind.is_symlink() && !e.path().canonicalize().is_ok_and(|p| p.starts_with(&root)) {
+                away.push((e.path(), std::fs::read_link(e.path())?));
+                std::fs::remove_file(e.path())?;
+            }
+        }
+    }
+    Ok(away)
+}
+fn put_links(all: &Links) -> Result<()> {
+    #[cfg(unix)]
+    for (at, to) in all {
+        std::os::unix::fs::symlink(to, at)?;
+    }
+    #[cfg(not(unix))]
+    let _ = all;
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Dockerfile,
@@ -191,7 +220,13 @@ pub async fn image(r: &Request<'_>, log: &Log, cancel: &CancellationToken) -> Re
                 // that runs as root: LD_PRELOAD or DOCKER_HOST would take it over.
                 p.arg("--env").arg(format!("{k}={v}"));
             }
-            run(p, log, cancel).await.context("Railpack could not work out how to build this app")?;
+            // It reads the files here, as root, so no link may lead it to files of
+            // the server. The build itself only sees the repository.
+            let root = r.checkout.to_owned();
+            let away = tokio::task::spawn_blocking(move || take_links(&root)).await??;
+            let done = run(p, log, cancel).await;
+            put_links(&away)?;
+            done.context("Railpack could not work out how to build this app")?;
             let version = std::env::var("HOSTY_RAILPACK_VERSION").unwrap_or_else(|_| "latest".into());
             c.arg("--build-arg")
                 .arg(format!("BUILDKIT_SYNTAX=ghcr.io/railwayapp/railpack-frontend:{version}"));
@@ -288,6 +323,24 @@ pub fn hint(log: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn links_out_of_the_checkout_are_away_while_root_reads_it() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        std::fs::create_dir(p.join("sub")).unwrap();
+        std::fs::write(p.join("real"), "x").unwrap();
+        symlink("../real", p.join("sub/good")).unwrap();
+        symlink("/etc/passwd", p.join("sub/bad")).unwrap();
+        symlink("sub/bad", p.join("chain")).unwrap();
+        symlink("/etc", p.join("dir")).unwrap();
+        let away = take_links(p).unwrap();
+        assert!(away.len() == 3 && p.join("sub/good").exists());
+        assert!(["sub/bad", "chain", "dir"].iter().all(|l| p.join(l).symlink_metadata().is_err()));
+        put_links(&away).unwrap();
+        assert_eq!(std::fs::read_link(p.join("sub/bad")).unwrap(), Path::new("/etc/passwd"));
+    }
     #[test]
     fn detection() {
         let d = tempfile::tempdir().unwrap();

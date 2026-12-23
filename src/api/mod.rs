@@ -2,6 +2,7 @@
 mod apps;
 mod data;
 mod mcp;
+mod security;
 mod server;
 mod settings;
 mod team;
@@ -15,7 +16,9 @@ use crate::{
     auth::{self, Role, User},
     crypto,
     db::{self, now},
-    proxy::Visitor,
+    proxy::{self, Visitor},
+    shield::{self, Preset, Verdict},
+    watch,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -83,13 +86,29 @@ pub fn owner(u: &User, id: &str) -> Result<(), ApiError> {
     Err(ApiError(StatusCode::FORBIDDEN, "only admins and the owners of this project can delete it or what is in it".into()))
 }
 
-async fn signed_in(headers: &HeaderMap, agent: Option<&mcp::Agent>, ctx: &Ctx, need: Role) -> Result<User, ApiError> {
+pub fn place(v: &Visitor, headers: &HeaderMap) -> auth::Place {
+    let agent = headers.get(header::USER_AGENT).map(|a| String::from_utf8_lossy(a.as_bytes())).unwrap_or_default();
+    auth::Place { ip: v.ip.to_string(), agent: watch::tame(&agent, 200) }
+}
+
+async fn signed_in(headers: &HeaderMap, agent: Option<&mcp::Agent>, visitor: Option<&Visitor>, ctx: &Ctx, need: Role) -> Result<User, ApiError> {
     let denied = || ApiError(StatusCode::UNAUTHORIZED, "please sign in".into());
     let user = match agent {
         Some(agent) => agent.0.clone(),
         None => {
             let token = cookie(headers).ok_or_else(denied)?.to_owned();
-            ctx.db.read(move |c| auth::session_user(c, &token)).await?.ok_or_else(denied)?
+            let t = token.clone();
+            let s = ctx.db.read(move |c| auth::session(c, &t)).await?.ok_or_else(denied)?;
+            // Once a minute is enough to show where a session is used.
+            if let Some(v) = visitor.filter(|_| now() - s.last_seen >= 60) {
+                let new = place(v, headers);
+                let p = new.clone();
+                ctx.db
+                    .write(move |c| Ok(c.execute("UPDATE sessions SET last_seen=?,ip=?,agent=? WHERE token_hash=?", params![now(), p.ip, p.agent, crypto::sha256_hex(&token)])?))
+                    .await?;
+                watch::moved(ctx, &s.user.email, &s.place, &new).await?;
+            }
+            s.user
         }
     };
     if user.role < need {
@@ -97,12 +116,17 @@ async fn signed_in(headers: &HeaderMap, agent: Option<&mcp::Agent>, ctx: &Ctx, n
     }
     Ok(user)
 }
+/// Whoever a request belongs to, for the security log.
+async fn whoever(ctx: &Ctx, token: Option<String>) -> Option<User> {
+    let t = token?;
+    ctx.db.read(move |c| auth::session(c, &t)).await.ok().flatten().map(|s| s.user)
+}
 macro_rules! role_extractor {
     ($t:ident) => {
         impl FromRequestParts<Arc<Ctx>> for $t {
             type Rejection = ApiError;
             async fn from_request_parts(p: &mut Parts, ctx: &Arc<Ctx>) -> Result<Self, ApiError> {
-                signed_in(&p.headers, p.extensions.get(), ctx, Role::$t).await.map(Self)
+                signed_in(&p.headers, p.extensions.get(), p.extensions.get(), ctx, Role::$t).await.map(Self)
             }
         }
     };
@@ -146,6 +170,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .merge(apps::routes())
         .merge(data::routes())
         .merge(mcp::routes())
+        .merge(security::routes())
         .merge(server::routes())
         .merge(settings::routes())
         .merge(team::routes())
@@ -153,34 +178,124 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .merge(terminal::routes())
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .fallback(assets)
-        .layer(middleware::from_fn(protect))
+        .layer(middleware::from_fn_with_state(ctx.clone(), protect))
         .with_state(ctx)
 }
 
-/// Refuses changes requested by other websites, and adds security headers.
-async fn protect(req: Request, next: Next) -> Response {
-    let path = req.uri().path();
-    let safe = matches!(*req.method(), Method::GET | Method::HEAD);
+/// Paths that write their own entries, which say more than "refused".
+fn tells_itself(path: &str, status: StatusCode) -> bool {
+    path == "/api/login" || path == "/api/setup" || path.starts_with("/api/invite") || status == StatusCode::FORBIDDEN && path.starts_with("/api/account/")
+}
+/// Stops scanners, floods and blocked addresses before they reach the panel.
+async fn guard(ctx: &Ctx, v: &Visitor, from: &auth::Place, method: &Method, path: &str, elsewhere: bool, token: Option<String>) -> Option<Response> {
+    if v.ip.is_loopback() {
+        return None;
+    }
+    // Without the method, because the panel slows down sign-ins by itself, and
+    // without the path, because probes are judged below.
+    let verdict = ctx.gate.check(v.ip, Preset::Standard, "", "/", &from.agent);
+    let probe = shield::is_panel_probe(path);
+    let detail = format!("{method} {path}");
+    match verdict {
+        Verdict::Allow if probe => {
+            // Any website can make a visitor's browser ask for this, for example
+            // as a picture. That must not ban the visitor.
+            if !elsewhere {
+                ctx.gate.probed(v.ip);
+            }
+            ctx.watch.count(&watch::PROBE, from, "", &detail);
+            Some((StatusCode::NOT_FOUND, "not found").into_response())
+        }
+        Verdict::Allow => None,
+        Verdict::Blocked => {
+            ctx.watch.count(if probe { &watch::PROBE } else { &watch::BLOCKED }, from, "", &detail);
+            proxy::refusal(&verdict)
+        }
+        // People who share an address with an attacker can go on once they are signed in.
+        Verdict::Slow(_) | Verdict::Banned(_) => match whoever(ctx, token).await {
+            Some(_) => {
+                if matches!(verdict, Verdict::Slow(_)) {
+                    ctx.gate.trust(v.ip);
+                }
+                None
+            }
+            None => {
+                ctx.watch.count(&watch::BLOCKED, from, "", &detail);
+                proxy::refusal(&verdict)
+            }
+        },
+    }
+}
+
+/// Refuses changes requested by other websites, notes who comes and who is
+/// refused, and adds security headers.
+async fn protect(State(ctx): Cx, req: Request, next: Next) -> Response {
+    let (path, method) = (req.uri().path().to_owned(), req.method().clone());
+    let safe = matches!(method, Method::GET | Method::HEAD);
+    let api = path.starts_with("/api/") || path == "/mcp";
+    let agent = req.extensions().get::<mcp::Agent>().map(|a| a.0.email.clone());
+    let visitor = req.extensions().get::<Visitor>().copied();
+    let from = visitor.map(|v| place(&v, req.headers())).unwrap_or_default();
+    let token = cookie(req.headers()).map(str::to_owned);
+    let bearer = req.headers().contains_key(header::AUTHORIZATION);
+    let elsewhere = req.headers().get("sec-fetch-site").is_some_and(|s| s == "cross-site");
+    let mut early = None;
+    // Tools make their requests from inside.
+    if let Some(v) = visitor.filter(|_| agent.is_none()) {
+        early = guard(&ctx, &v, &from, &method, &path, elsewhere, token.clone()).await;
+    }
     // Browsers only send a custom header to other sites after asking, and we
     // never give permission.
-    if !safe && !path.starts_with("/api/hooks/") && path != "/mcp" && !req.headers().contains_key("x-hosty") {
-        return ApiError(StatusCode::FORBIDDEN, "missing x-hosty header".into()).into_response();
+    if early.is_none() && !safe && !path.starts_with("/api/hooks/") && path != "/mcp" && !req.headers().contains_key("x-hosty") {
+        ctx.watch.count(&watch::FORGED, &from, "", &format!("{method} {path}"));
+        early = Some(ApiError(StatusCode::FORBIDDEN, "missing x-hosty header".into()).into_response());
     }
-    let api = path.starts_with("/api/") || path == "/mcp";
-    let mut r = if safe {
-        next.run(req).await
-    } else {
-        // When somebody closes the page, a change must not stop halfway.
-        tokio::spawn(next.run(req)).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let mut r = match early {
+        Some(r) => r,
+        None => {
+            let r = if safe {
+                next.run(req).await
+            } else {
+                // When somebody closes the page, a change must not stop halfway.
+                tokio::spawn(next.run(req)).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            };
+            let status = r.status();
+            let refused = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+            if r.extensions().get::<Page>().is_some() {
+                let user = whoever(&ctx, token).await.map(|u| u.email).unwrap_or_default();
+                ctx.watch.count(&watch::VISIT, &from, &user, &path);
+            } else if refused && !tells_itself(&path, status) {
+                let user = match agent {
+                    Some(a) => a,
+                    None => whoever(&ctx, token).await.map(|u| u.email).unwrap_or_default(),
+                };
+                let kind = if path.starts_with("/api/hooks/") {
+                    &watch::HOOK_FAILED
+                } else if path == "/mcp" && bearer {
+                    &watch::TOKEN_FAILED
+                } else if user.is_empty() {
+                    &watch::NO_SESSION
+                } else {
+                    &watch::DENIED
+                };
+                ctx.watch.count(kind, &from, &user, &format!("{method} {path}"));
+            }
+            r
+        }
     };
     let h = r.headers_mut();
     for (k, v) in [
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
         ("referrer-policy", "same-origin"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+        // Browsers ignore this for the self-signed certificate of the bare address.
+        ("strict-transport-security", "max-age=15552000"),
         (
             "content-security-policy",
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
         ),
     ] {
         h.insert(k, HeaderValue::from_static(v));
@@ -190,6 +305,10 @@ async fn protect(req: Request, next: Next) -> Response {
     }
     r
 }
+
+/// Marks an answer as a visit to the panel, not one of its files.
+#[derive(Clone)]
+struct Page;
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "web/dist"]
@@ -210,8 +329,11 @@ async fn assets(uri: Uri) -> Response {
         },
     };
     let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    Response::builder()
-        .header(header::CONTENT_TYPE, mime_guess::from_path(name).first_or_octet_stream().as_ref())
+    let mut b = Response::builder();
+    if name == "index.html" {
+        b = b.extension(Page);
+    }
+    b.header(header::CONTENT_TYPE, mime_guess::from_path(name).first_or_octet_stream().as_ref())
         .header(header::CONTENT_ENCODING, "gzip")
         .header(header::CACHE_CONTROL, cache)
         .body(Body::from(file.data))
@@ -237,7 +359,7 @@ pub async fn ensure_setup_token(ctx: &Ctx) -> Result<()> {
 async fn state(State(ctx): Cx, headers: HeaderMap) -> Out {
     let mut user = None;
     if let Some(t) = cookie(&headers).map(str::to_owned) {
-        user = ctx.db.read(move |c| auth::session_user(c, &t)).await?;
+        user = ctx.db.read(move |c| auth::session(c, &t)).await?.map(|s| s.user);
     }
     // Strangers do not need to know which version runs here.
     let version = user.as_ref().map(|_| env!("CARGO_PKG_VERSION"));
@@ -250,6 +372,20 @@ pub fn check_password(p: &str) -> Result<()> {
     ensure!(p.chars().count() >= 10, "use a password of at least 10 characters");
     ensure!(p.len() <= 200, "that password is too long");
     Ok(())
+}
+
+pub async fn hashed(ctx: &Ctx, password: String) -> Result<String> {
+    let _slot = ctx.hashing.acquire().await.context("shutting down")?;
+    tokio::task::spawn_blocking(move || auth::hash_password(&password)).await.context("cannot store the password")?
+}
+/// Counts a try before the password or token is looked at.
+pub fn may_try(ctx: &Ctx, v: &Visitor, from: &auth::Place, who: &str) -> Result<(), ApiError> {
+    ctx.logins.attempt(v.ip, who).map_err(|s| {
+        ctx.watch.count(&watch::THROTTLED, from, who, "had to wait");
+        // Counted too, or somebody who hurries would never reach fail2ban's limit.
+        log_refusal(v);
+        ApiError(StatusCode::TOO_MANY_REQUESTS, format!("too many attempts, wait {s} seconds"))
+    })
 }
 
 pub fn check_email(e: &str) -> Result<String> {
@@ -265,19 +401,20 @@ struct Setup {
     email: String,
     password: String,
 }
-async fn setup(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, Json(b): Json<Setup>) -> Result<Response, ApiError> {
+async fn setup(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, headers: HeaderMap, Json(b): Json<Setup>) -> Result<Response, ApiError> {
     use subtle::ConstantTimeEq;
-    if let Some(s) = ctx.logins.retry_after(v.ip) {
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("too many attempts, wait {s} seconds")));
-    }
+    let from = place(&v, &headers);
+    may_try(&ctx, &v, &from, "")?;
     let real = std::fs::read_to_string(ctx.cfg.setup_token_path()).unwrap_or_default();
     if real.is_empty() || !bool::from(real.trim().as_bytes().ct_eq(b.token.trim().as_bytes())) {
-        ctx.logins.failed(v.ip);
+        ctx.watch.count(&watch::SETUP_FAILED, &from, "", "wrong setup token");
         return Err(ApiError(StatusCode::FORBIDDEN, "that setup token is not right. On the server, run: sudo cat /var/lib/hosty/setup-token".into()));
     }
+    ctx.logins.succeeded(v.ip);
     let email = check_email(&b.email)?;
     check_password(&b.password)?;
-    let hash = auth::hash_password(&b.password)?;
+    let hash = hashed(&ctx, b.password).await?;
+    let (e, p) = (email.clone(), from.clone());
     let t = ctx
         .db
         .write(move |c| {
@@ -289,9 +426,10 @@ async fn setup(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, Jso
                 params![id, email, hash, now()],
             )?;
             c.execute("INSERT INTO projects(id,name,created_at) VALUES (?,'My project',?)", params![crypto::id(), now()])?;
-            auth::create_session(c, &id)
+            auth::create_session(c, &id, &p)
         })
         .await?;
+    watch::note(&ctx.db, &watch::SETUP, &from, &e, "created the first account").await?;
     _ = std::fs::remove_file(ctx.cfg.setup_token_path());
     Ok((set_cookie(&t, auth::SESSION_DAYS * 86400), Json(json!({"ok": true}))).into_response())
 }
@@ -312,21 +450,20 @@ fn log_refusal(v: &Visitor) {
         tracing::warn!("login failed for proxied visitor {}", v.ip);
     }
 }
-async fn login(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, Json(b): Json<Login>) -> Result<Response, ApiError> {
-    if let Some(s) = ctx.logins.retry_after(v.ip) {
-        // Counted too, or somebody who hurries would never reach fail2ban's limit.
-        log_refusal(&v);
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("too many attempts, wait {s} seconds")));
-    }
+async fn login(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, headers: HeaderMap, Json(b): Json<Login>) -> Result<Response, ApiError> {
     if b.password.len() > 200 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "that password is too long".into()));
     }
+    let from = place(&v, &headers);
     let email = b.email.trim().to_owned();
-    let found: Option<(String, String, Option<String>, i64)> = ctx
+    // People type their password into the wrong field; that must not be stored.
+    let shown = check_email(&email).unwrap_or_default();
+    may_try(&ctx, &v, &from, &shown)?;
+    let found: Option<(String, String, Option<String>, i64, String)> = ctx
         .db
         .read(move |c| {
-            Ok(c.query_row("SELECT id,password_hash,totp_secret,totp_last_step FROM users WHERE email=?", [email], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok(c.query_row("SELECT id,password_hash,totp_secret,totp_last_step,email FROM users WHERE email=?", [email], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .optional()?)
         })
@@ -343,34 +480,47 @@ async fn login(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, Jso
         .await
         .context("password check failed")?
     };
-    let refuse = |msg: &str| {
-        ctx.logins.failed(v.ip);
+    let exists = found.is_some();
+    let Some((id, _, totp, last, email)) = found.filter(|_| good) else {
+        ctx.watch.count(&watch::LOGIN_FAILED, &from, &shown, if exists { "wrong password" } else { "no such account" });
         log_refusal(&v);
-        ApiError(StatusCode::UNAUTHORIZED, msg.into())
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "wrong email or password".into()));
     };
-    let Some((id, _, totp, last)) = found.filter(|_| good) else {
-        return Err(refuse("wrong email or password"));
-    };
-    let mut step = last;
+    let mut step = None;
     if let Some(s) = totp {
         if b.code.is_empty() {
+            ctx.logins.undo(v.ip);
             return Ok(Json(json!({"code_needed": true})).into_response());
         }
         let secret = ctx.crypto.decrypt(&format!("totp:{id}"), &s)?;
-        step = auth::verify_totp(&secret, &b.code, last).ok_or_else(|| refuse("that code is not right"))?;
+        step = auth::verify_totp(&secret, &b.code, last);
+        if step.is_none() {
+            watch::wrong_code(&ctx, &from, &email).await?;
+            log_refusal(&v);
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "that code is not right".into()));
+        }
     }
-    ctx.logins.succeeded(v.ip);
+    let p = from.clone();
     let t = ctx
         .db
         .write(move |c| {
-            c.execute("UPDATE users SET totp_last_step=? WHERE id=?", params![step, id])?;
-            auth::create_session(c, &id)
+            if let Some(step) = step {
+                // Two requests with the same code: only the first one gets in.
+                let n = c.execute("UPDATE users SET totp_last_step=?1 WHERE id=?2 AND totp_last_step<?1", params![step, id])?;
+                ensure!(n == 1, "that code was already used, wait for the next one");
+            }
+            auth::create_session(c, &id, &p)
         })
         .await?;
+    let failed = ctx.logins.succeeded(v.ip);
+    watch::signed_in(&ctx, &from, &email, failed).await?;
     Ok((set_cookie(&t, auth::SESSION_DAYS * 86400), Json(json!({"ok": true}))).into_response())
 }
 
-async fn logout(State(ctx): Cx, headers: HeaderMap) -> Result<Response, ApiError> {
+async fn logout(State(ctx): Cx, axum::Extension(v): axum::Extension<Visitor>, headers: HeaderMap) -> Result<Response, ApiError> {
+    if let Some(u) = whoever(&ctx, cookie(&headers).map(str::to_owned)).await {
+        watch::note(&ctx.db, &watch::LOGOUT, &place(&v, &headers), &u.email, "").await?;
+    }
     if let Some(t) = cookie(&headers).map(crypto::sha256_hex) {
         ctx.db
             .write(move |c| {
