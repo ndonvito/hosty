@@ -7,7 +7,7 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 ## What it does
 
 **Apps**
-- From GitHub, any Git server, a Docker image, a Compose file, or one of 22 templates (WordPress, Ghost, Nextcloud, n8n, Umami and more), which say beforehand whether they fit your server.
+- From GitHub, any Git server, a Docker image, a Compose file, or one of 22 templates (WordPress, Ghost, Nextcloud, n8n, Umami and more), with pictures, their latest update and whether they fit your server.
 - Pick a branch; every push to it deploys. Pull requests can get their own temporary copy.
 - Builds with your Dockerfile, with Railpack (detects the language), or as a static site.
 - Deploys without downtime, returns to the old version when the new one fails, and rolls back in one click.
@@ -16,6 +16,7 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 **Domains**
 - Automatic Let's Encrypt certificates, plus a free address for every app before you own a domain.
 - Cloudflare: creates DNS records with a switch at each domain, controls the proxy, issues wildcard certificates and shows visitors' real addresses.
+- When an app is offline, visitors get a saved copy of its public pages, or a friendly message. The address of a deleted app says that the site was removed. Copies can be turned off for each app.
 
 **Data**
 - PostgreSQL, MySQL, MariaDB, MongoDB and Redis, private unless you open them.
@@ -26,6 +27,10 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 - Messages to Discord, Slack, Telegram, email or your own webhook about deployments, outages, backups, cron jobs, certificates and the server. Each channel hears about everything, or only about the projects you choose.
 - Restart the server, hosty (with its proxy), Docker or fail2ban from the panel.
 - Limits against floods, form spam and scanners. fail2ban for SSH and the panel.
+- Secure the server from the panel: firewall, automatic security updates, fail2ban, and SSH by key only. The SSH change undoes itself after 10 minutes unless you confirm that you can still log in.
+- Delete an app, a database or a whole project from its "…" menu, with or without its data. Data that you keep stays listed until you delete it. Only admins and the owners of a project can do this.
+- Beta versions, if you turn them on under Upgrades.
+- Disk use of every app and database, with a message when one passes the size you choose. It warns only; it does not stop anything.
 - Team members as admin, deployer or viewer, for the whole server or some projects.
 
 **AI assistants**
@@ -50,7 +55,7 @@ scp dist/hosty-linux-x86_64.tar.gz root@server:
 ssh root@server 'mkdir -p hosty && tar xzf hosty-linux-x86_64.tar.gz -C hosty && HOSTY_BINARY=hosty/hosty bash hosty/install.sh'
 ```
 
-The installer adds swap, Docker and the services, and offers to secure the server: firewall, fail2ban, automatic security updates and SSH by key only.
+The installer adds swap, Docker and the services, and offers to secure the server: firewall, fail2ban, automatic security updates and SSH by key only. You can also do that later in the panel, under Security.
 
 | | |
 |---|---|

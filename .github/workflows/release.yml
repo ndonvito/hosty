@@ -1,5 +1,6 @@
 # Publishes a release that servers can upgrade to. Raise the version in
 # Cargo.toml, commit, then: git tag v1.2.3 && git push origin main v1.2.3
+# A version such as 1.2.3-beta.1 is offered only to servers that ask for betas.
 name: Release
 on:
   push:
@@ -30,8 +31,18 @@ jobs:
       - run: bash packaging/release.sh x86_64 arm64
       # A draft until every file is there, so no server sees half a release.
       - run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "hosty ${GITHUB_REF_NAME#v}" \
+          beta=
+          [[ $GITHUB_REF_NAME != *-beta.* ]] || beta=yes
+          gh release create "$GITHUB_REF_NAME" ${beta:+--prerelease} --draft --verify-tag --generate-notes --title "hosty ${GITHUB_REF_NAME#v}" \
             dist/hosty-linux-x86_64.tar.gz dist/hosty-linux-arm64.tar.gz dist/SHA256SUMS dist/VERSION
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          if [[ -n $beta ]]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+            # Where servers that ask for betas look for the newest one.
+            gh release view beta >/dev/null 2>&1 ||
+              gh release create beta --prerelease --target "$GITHUB_SHA" --title "Newest beta version" --notes "Tells servers with beta versions turned on which one is the newest. Do not delete it."
+            gh release upload beta dist/VERSION --clobber
+          else
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          fi
         env:
           GH_TOKEN: ${{ github.token }}

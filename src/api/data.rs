@@ -58,10 +58,9 @@ async fn create(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     let d = ctx
         .db
         .write(move |c| {
-            let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)", [&b.project_id], |r| r.get(0))?;
-            ensure!(exists, "that project no longer exists");
+            let project = settings::project_for(c, &b.project_id)?;
             let slug = apps::slugify(&n);
-            databases::insert(&c2, c, &New { project: b.project_id, slug, name: n, engine: b.engine, version: b.version, memory: None })
+            databases::insert(&c2, c, &New { project, slug, name: n, engine: b.engine, version: b.version, memory: None })
         })
         .await?;
     databases::create(&ctx, d.id.clone());
@@ -118,6 +117,10 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
             return Err(ApiError(StatusCode::BAD_REQUEST, "enter a CPU limit of at least 0.05".into()));
         }
     }
+    if let Some(x) = b.get("disk_warn_mb") {
+        d.disk_warn_mb = x.as_i64();
+        apps::check_disk(d.disk_warn_mb)?;
+    }
     if let Some(p) = b.get("public_port") {
         // Docker opens published ports past the firewall.
         if u.role < Role::Admin {
@@ -139,7 +142,7 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
         .write(move |c| {
             let taken: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM databases WHERE public_port=? AND id<>?)", params![d.public_port, i], |r| r.get(0))?;
             ensure!(!taken, "another database uses this port");
-            c.execute("UPDATE databases SET name=?,mem_limit_mb=?,cpu_limit=?,public_port=? WHERE id=?", params![d.name, d.mem_limit_mb, d.cpu_limit, d.public_port, i])?;
+            c.execute("UPDATE databases SET name=?,mem_limit_mb=?,cpu_limit=?,public_port=?,disk_warned=disk_warned AND disk_warn_mb IS ?,disk_warn_mb=? WHERE id=?", params![d.name, d.mem_limit_mb, d.cpu_limit, d.public_port, d.disk_warn_mb, d.disk_warn_mb, i])?;
             Ok(())
         })
         .await?;
@@ -154,8 +157,9 @@ struct Remove {
     #[serde(default)]
     delete_data: bool,
 }
-async fn remove(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(id): Path<String>, Query(q): Query<Remove>) -> Out {
+async fn remove(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Query(q): Query<Remove>) -> Out {
     let d = load(&ctx, &u, &id).await?;
+    owner(&u, &d.project_id)?;
     databases::delete(&ctx, &d, q.delete_data).await?;
     audit(&ctx, &u, &v, if q.delete_data { "deleted database and its data" } else { "deleted database" }, &d.name).await?;
     ok()

@@ -9,7 +9,7 @@
 
   interface Last { state: string; message: string; from: string; to: string; at: number }
   interface Point { id: string; reason: string; version: string; at: number }
-  interface Info { version: string; last: Last | null; points: Point[]; offer: string | null }
+  interface Info { version: string; last: Last | null; points: Point[]; offer: string | null; beta: boolean }
   let s = $state<Info>();
   /** Hosty restarts during an upgrade, so failed requests are normal then. */
   let away = $state(false);
@@ -33,6 +33,11 @@
     await attempt(async () => (asked = await get('/upgrade/latest')));
     checking = false;
   }
+  async function beta(on: boolean) {
+    await attempt(async () => { await api('PUT', '/upgrade', { beta: on }); asked = undefined; }, on ? 'Beta versions are offered too' : 'Only finished versions are offered');
+    await load();
+    shared.upgrade = s?.offer ?? null;
+  }
   let up: Dialog;
   let back: Dialog;
   let chosen = $state<Point>();
@@ -53,6 +58,10 @@
 
 <Page title="Upgrades" sub="Your sites stay online while hosty is upgraded.">
   <Frame main title="hosty {s?.version ?? shared.version}" sub={found ? (found.newer ? `Version ${found.latest} is available.` : 'This is the newest version.') : 'Hosty looks for new versions once a day, and never upgrades without asking.'} actions={check} children={s?.last ? last : undefined} />
+  <Frame title="Beta versions" sub="Try new things before everybody else.">
+    <label class="flex max-w-prose items-start gap-2.5"><input class="mt-1" type="checkbox" disabled={!s || busy} checked={s?.beta} onchange={(e) => beta(e.currentTarget.checked)} />
+      <span>Also offer me beta versions<span class="hint block">They are still being tested and can have faults, so leave this off on servers that matter. Nothing is installed without asking. When you turn it off, a beta that is installed stays until the next finished version.</span></span></label>
+  </Frame>
   <Frame title="Restore points" sub="Saved before every upgrade: the program, its database and its settings. The last few are kept." flush>
     {#snippet actions()}<button class="btn" disabled={saving || busy} onclick={async () => { saving = true; await attempt(async () => { await api('POST', '/upgrade/points'); await load(); }, 'Restore point saved'); saving = false; }}>Save one now</button>{/snippet}
     <ul class="rows">

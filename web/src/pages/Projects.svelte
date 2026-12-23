@@ -8,6 +8,7 @@
   import { count } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
   import Page from '../lib/Page.svelte';
+  import ProjectMenu from '../lib/ProjectMenu.svelte';
   import { attempt, can, go, poll, shared } from '../lib/state.svelte';
   import Status from '../lib/Status.svelte';
   import Things from '../lib/Things.svelte';
@@ -36,7 +37,6 @@
   const holds = (x: (typeof all)[number]) => [count(x.apps.length, 'app'), count(x.databases.length, 'database')].join(' · ');
 
   let form: Dialog;
-  let drop: Dialog;
   let chosen = $state<Project>();
   let name = $state('');
   function edit(p?: Project) {
@@ -52,19 +52,14 @@
   {const empty = $derived(!one.apps.length && !one.databases.length)}
   <Page title={one.p.name} sub={holds(one)} crumbs={[{ name: 'Projects', href: '/projects' }]}>
     {#snippet actions()}
-      {#if can.admin}<button class="btn" onclick={() => edit(one.p)}>Rename</button>{/if}
       {#if can.create}<a class="btn" href="/new-database/{id}">New database</a><a class="btn btn-main" href="/new/{id}"><Plus /> New app</a>{/if}
+      <ProjectMenu project={one.p} apps={one.apps} databases={one.databases} onrename={() => edit(one.p)} ondelete={() => go('/projects')} />
     {/snippet}
     <Frame title="Apps and databases" main sub="They can reach each other by name." flush={!empty}>
-      {#if empty}<p class="text-dim">This project is empty.</p>{:else}<Things apps={one.apps} databases={one.databases} />{/if}
+      {#if empty}<p class="text-dim">This project is empty.</p>{:else}<Things apps={one.apps} databases={one.databases} onchange={load} />{/if}
     </Frame>
     {#if can.admin}
       {#key one.p.name}<Channels project={id} />{/key}
-      {#if all.length > 1}
-        <Frame title="Delete project" sub={empty ? 'Nothing else is deleted, because it is empty.' : 'Delete its apps and databases first.'}>
-          {#snippet actions()}<button class="btn btn-bad" disabled={!empty} onclick={() => { chosen = one.p; drop.open(); }}>Delete project</button>{/snippet}
-        </Frame>
-      {/if}
     {/if}
   </Page>
 {:else if !id}
@@ -74,15 +69,18 @@
       <Frame title="All projects" main flush>
         <ul class="rows">
           {#each all as x (x.p.id)}
-            <li class="relative flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3.5 hover:bg-sunk/60">
+            <li class="relative flex items-center gap-x-4 px-4 py-3.5 hover:bg-sunk/60">
               <span class="tile size-9 rounded-lg [&>svg]:size-4"><FolderKanban /></span>
-              <div class="min-w-0 flex-1 basis-40">
-                <a href="/projects/{x.p.id}" class="block truncate font-medium after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-main">{x.p.name}</a>
-                <p class="text-[0.8125rem] text-dim">{holds(x)}</p>
+              <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-2">
+                <div class="min-w-0 flex-1 basis-40">
+                  <a href="/projects/{x.p.id}" class="block truncate font-medium after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-main">{x.p.name}</a>
+                  <p class="text-[0.8125rem] text-dim">{holds(x)}</p>
+                </div>
+                <div class="flex flex-wrap gap-1.5">{#each x.sum as [text, kind] (kind)}<Status {kind} {text} />{/each}</div>
               </div>
-              <div class="flex flex-wrap gap-1.5">{#each x.sum as [text, kind] (kind)}<Status {kind} {text} />{/each}</div>
+              <ProjectMenu project={x.p} apps={x.apps} databases={x.databases} onrename={() => edit(x.p)} ondelete={load} />
             </li>
-          {:else}<li class="px-4 py-3.5 text-dim">No projects yet.</li>{/each}
+          {:else}<li class="px-4 py-3.5 text-dim">No projects. The first app or database makes one, or you add it here.</li>{/each}
         </ul>
       </Frame>
     {/if}
@@ -96,7 +94,4 @@
   if (made) go(`/projects/${made.id}`);
 }}>
   <div class="field"><label for="project">Name</label><input class="input" id="project" required maxlength="60" autocomplete="off" bind:value={name} /></div>
-</Dialog>
-<Dialog bind:this={drop} bad title="Delete {chosen?.name}?" action="Delete project" onsubmit={async () => { await api('DELETE', `/projects/${chosen?.id}`); go('/projects'); }}>
-  <p>This cannot be undone.</p>
 </Dialog>

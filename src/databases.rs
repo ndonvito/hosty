@@ -47,6 +47,10 @@ pub struct Database {
     pub error: String,
     pub mem_limit_mb: Option<i64>,
     pub cpu_limit: Option<f64>,
+    /// Send a message when it uses this much of the disk.
+    pub disk_warn_mb: Option<i64>,
+    /// Bytes, measured every hour.
+    pub disk_used: Option<i64>,
     pub public_port: Option<u16>,
     pub created_at: i64,
 }
@@ -67,6 +71,8 @@ impl Database {
             error: r.get("error")?,
             mem_limit_mb: r.get("mem_limit_mb")?,
             cpu_limit: r.get("cpu_limit")?,
+            disk_warn_mb: r.get("disk_warn_mb")?,
+            disk_used: r.get("disk_used")?,
             public_port: r.get("public_port")?,
             created_at: r.get("created_at")?,
         })
@@ -278,8 +284,12 @@ pub async fn delete(ctx: &Ctx, d: &Database, with_data: bool) -> Result<()> {
         ctx.docker.remove_volume(&d.docker_volume).await?;
     }
     let id = d.id.clone();
+    let kept = (!with_data).then(|| (d.docker_volume.clone(), format!("Database {}", d.name)));
     ctx.db
         .write(move |c| {
+            if let Some((volume, label)) = kept {
+                crate::disk::keep(c, &volume, &label)?;
+            }
             c.execute("DELETE FROM backup_plans WHERE kind='database' AND target=?", [&id])?;
             c.execute("DELETE FROM metrics WHERE target=?", [&id])?;
             c.execute("DELETE FROM databases WHERE id=?", [id])?;

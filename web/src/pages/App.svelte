@@ -19,6 +19,7 @@
   import Page from '../lib/Page.svelte';
   import Report from '../lib/Report.svelte';
   import { attempt, can, go, poll, say, shared } from '../lib/state.svelte';
+  import ServiceMenu from '../lib/ServiceMenu.svelte';
   import Status from '../lib/Status.svelte';
   import Terminal from '../lib/Terminal.svelte';
 
@@ -63,6 +64,9 @@
       await load();
       if (a === 'deploy' || a === 'apply') go(`/apps/${id}/deployments`);
     }, done);
+  const compose = $derived(d?.app.source_kind === 'compose' || d?.app.build_type === 'compose');
+  /** Where to go when the app is deleted: its project, or the app a preview belongs to. */
+  const home = $derived(d?.app.parent_id ? `/apps/${d.app.parent_id}` : `/projects/${d?.app.project_id}`);
   const busy = $derived(d?.deployments.some((x) => x.status === 'running' || x.status === 'queued'));
   const main = $derived([...(d?.domains ?? [])].filter((x) => !x.redirect_to).sort((a, b) => +b.cert - +a.cert || +a.https - +b.https)[0]);
 </script>
@@ -83,6 +87,7 @@
           {/if}
           <button class="btn btn-main" onclick={() => act('deploy')}><Rocket /> {d!.app.live_deployment ? 'Redeploy' : 'Deploy'}</button>
         {/if}
+        <ServiceMenu kind="app" {id} name={d!.app.name} project={d!.app.project_id} running={d!.app.desired === 'running'} ready={!!d!.app.container_id && !busy} data={!!d!.volumes.length || compose} onchange={load} ondelete={() => go(home)} />
       </div>
     {/snippet}
     {#if tab === 'logs'}
@@ -92,7 +97,7 @@
         {:else}<p class="text-dim">Logs appear here after the first successful deployment.</p>{/if}
       </Frame>
     {:else if tab === 'analytics'}<Report path="/apps/{id}/analytics" />
-    {:else if tab === 'monitoring'}<History path="/apps/{id}/history" memory={d.app.mem_limit_mb ? d.app.mem_limit_mb * 1048576 : undefined} />
+    {:else if tab === 'monitoring'}<History path="/apps/{id}/history" disk memory={d.app.mem_limit_mb ? d.app.mem_limit_mb * 1048576 : undefined} />
     {:else if tab === 'crons'}<Crons {id} />
     {:else if tab === 'terminal'}
       {const up = $derived(!!d.app.container_id && d.app.desired === 'running')}

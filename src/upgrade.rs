@@ -1,7 +1,12 @@
 //! In-place upgrades and restore points. The work itself is done by a shell
 //! script outside this process (packaging/lib/restore-point), because it has to
 //! go on when hosty stops, and to work when hosty does not start.
-use crate::{Ctx, config::Config, db::now, notify};
+use crate::{
+    Ctx,
+    config::Config,
+    db::{Db, now},
+    notify,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,9 +17,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SCRIPT: &str = "/usr/local/lib/hosty/restore-point";
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 
-fn parts(v: &str) -> Option<[u64; 3]> {
-    let mut p = v.trim().trim_start_matches('v').split('.').map(|x| x.parse().ok());
-    let out = [p.next()??, p.next()??, p.next()??];
+/// 1.2.3 or 1.2.3-beta.4. The last number is the beta; the finished version comes after all of them.
+fn parts(v: &str) -> Option<[u64; 4]> {
+    let v = v.trim().trim_start_matches('v');
+    let (v, beta) = match v.split_once("-beta.") {
+        Some((v, n)) => (v, n.parse().ok().filter(|n| *n < u64::MAX)?),
+        None => (v, u64::MAX),
+    };
+    let mut p = v.split('.').map(|x| x.parse().ok());
+    let out = [p.next()??, p.next()??, p.next()??, beta];
     p.next().is_none().then_some(out)
 }
 pub fn newer(a: &str, b: &str) -> bool {
@@ -41,9 +52,30 @@ async fn text(url: &str) -> Result<String> {
     Ok(t)
 }
 
-/// The newest published version.
-pub async fn latest(cfg: &Config) -> Result<String> {
-    let v = text(&format!("{}/latest/download/VERSION", cfg.releases)).await?;
+/// Whether this server also wants versions that are still being tested.
+pub async fn beta(db: &Db) -> Result<bool> {
+    Ok(db.setting("beta").await?.as_deref() == Some("on"))
+}
+pub async fn set_beta(ctx: &Ctx, on: bool) -> Result<()> {
+    ctx.db.set_setting("beta", if on { "on" } else { "off" }.into()).await?;
+    // What was found before may be a beta.
+    ctx.db.set_setting("latest_version", String::new()).await
+}
+/// The newest published version. GitHub does not count betas as the latest one,
+/// so the newest of them is also written to a release with the name "beta".
+pub async fn latest(cfg: &Config, beta: bool) -> Result<String> {
+    let stable = published(cfg, "latest/download").await?;
+    if beta {
+        match published(cfg, "download/beta").await {
+            Ok(b) if newer(&b, &stable) => return Ok(b),
+            Err(e) => tracing::info!("no beta version found: {e:#}"),
+            _ => {}
+        }
+    }
+    Ok(stable)
+}
+async fn published(cfg: &Config, place: &str) -> Result<String> {
+    let v = text(&format!("{}/{place}/VERSION", cfg.releases)).await?;
     let v = v.trim().trim_start_matches('v').to_owned();
     ensure!(parts(&v).is_some(), "the release server sent no version");
     Ok(v)
@@ -51,7 +83,7 @@ pub async fn latest(cfg: &Config) -> Result<String> {
 
 /// Looks for a new version and remembers it, so the panel can offer it.
 pub async fn look(ctx: &Ctx) -> Result<String> {
-    let v = latest(&ctx.cfg).await?;
+    let v = latest(&ctx.cfg, beta(&ctx.db).await?).await?;
     found(ctx, &v).await?;
     Ok(v)
 }
@@ -114,7 +146,7 @@ async fn unpack(cfg: &Config, archive: &Path) -> Result<(std::path::PathBuf, Str
 }
 
 /// Starts the upgrade outside hosty. `file` is a local release archive.
-pub async fn start(cfg: &Config, db: &crate::db::Db, file: Option<&Path>) -> Result<String> {
+pub async fn start(cfg: &Config, db: &Db, file: Option<&Path>) -> Result<String> {
     ensure!(!busy().await, "an upgrade is already running");
     let deploying: i64 = db.read(|c| Ok(c.query_row("SELECT count(*) FROM deployments WHERE status='running'", [], |r| r.get(0))?)).await?;
     ensure!(deploying == 0, "a deployment is running. Try again when it is finished.");
@@ -125,7 +157,7 @@ pub async fn start(cfg: &Config, db: &crate::db::Db, file: Option<&Path>) -> Res
     let (dir, version) = if let Some(f) = file {
         unpack(cfg, f).await?
     } else {
-        let v = latest(cfg).await?;
+        let v = latest(cfg, beta(db).await?).await?;
         ensure!(newer(&v, VERSION), "this is already the newest version");
         let archive = cfg.data_dir.join("upgrade.tar.gz");
         download(cfg, &v, &archive).await?;
@@ -305,6 +337,8 @@ mod tests {
     fn versions() {
         assert!(newer("1.10.0", "1.9.9") && newer("v2.0.0", "1.0.0"));
         assert!(!newer("1.0.0", "1.0.0") && !newer("1.0", "0.9.0") && !newer("1.0.0-rc1", "0.1.0"));
+        assert!(newer("0.6.0-beta.1", "0.5.9") && newer("0.6.0-beta.10", "0.6.0-beta.9") && newer("0.6.0", "0.6.0-beta.10"));
+        assert!(!newer("0.6.0-beta.1", "0.6.0") && !newer("0.6.0-beta.", "0.1.0"));
     }
     #[test]
     fn a_failed_copy_keeps_the_one_before() {

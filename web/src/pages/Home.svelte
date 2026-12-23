@@ -3,15 +3,15 @@
   import Cpu from '@lucide/svelte/icons/cpu';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
   import MemoryStick from '@lucide/svelte/icons/memory-stick';
-  import Pencil from '@lucide/svelte/icons/pencil';
   import Plus from '@lucide/svelte/icons/plus';
-  import Trash from '@lucide/svelte/icons/trash-2';
   import { api, get, type Metrics, type Overview } from '../lib/api';
+  import Checklist from '../lib/Checklist.svelte';
   import Consumers from '../lib/Consumers.svelte';
   import Dialog from '../lib/Dialog.svelte';
   import { count, size, span } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
   import Page from '../lib/Page.svelte';
+  import ProjectMenu from '../lib/ProjectMenu.svelte';
   import { attempt, can, poll, shared } from '../lib/state.svelte';
   import Things from '../lib/Things.svelte';
   import Stats, { type Stat } from '../lib/Stats.svelte';
@@ -71,12 +71,13 @@
     {#if can.create}<a class="btn btn-main" href="/new"><Plus /> New app</a>{/if}
   {/snippet}
 
+  {#if can.admin && can.whole}<Checklist />{/if}
   {#if can.whole}<Stats {stats} /><Consumers few={4} />{/if}
   {#if data}
     {#if data.apps.length === 0 && data.databases.length === 0}
       <Frame title="Deploy your first app" main>
         <p class="max-w-prose text-dim">Choose a Git repository and a branch. Hosty builds it, gives it an address and deploys again on every push.</p>
-        {#if can.create}<div class="mt-4 flex flex-wrap gap-2"><a class="btn btn-main" href="/new"><Plus /> New app</a><a class="btn" href="/templates">Choose a ready-made app</a></div>{/if}
+        {#if can.create}<div class="mt-4 flex flex-wrap gap-2"><a class="btn btn-main" href="/new"><Plus /> New app</a><a class="btn" href="/templates">Choose a template</a></div>{/if}
       </Frame>
     {/if}
     {#each data.projects as p (p.id)}
@@ -85,14 +86,11 @@
       {#if apps.length || databases.length || data.projects.length > 1}
         <Frame title={p.name} main flush={!!(apps.length || databases.length)} sub={[count(apps.length, 'app'), databases.length && count(databases.length, 'database')].filter(Boolean).join(' · ')}>
           {#snippet actions()}
-            {#if can.admin && !apps.length && !databases.length && data!.projects.length > 1}
-              <button class="btn-icon" aria-label="Delete {p.name}" title="Delete project" onclick={() => attempt(async () => { await api('DELETE', `/projects/${p.id}`); await load(); })}><Trash /></button>
-            {/if}
-            {#if can.admin}<button class="btn-icon" aria-label="Rename {p.name}" title="Rename project" onclick={() => edit(p.id, p.name)}><Pencil /></button>{/if}
             {#if can.create}<a class="btn-icon" aria-label="New app in {p.name}" title="New app" href="/new/{p.id}"><Plus /></a>{/if}
+            <ProjectMenu project={p} {apps} {databases} onrename={() => edit(p.id, p.name)} ondelete={load} />
           {/snippet}
           {#if apps.length || databases.length}
-            <Things {apps} {databases} />
+            <Things {apps} {databases} onchange={load} />
           {:else}<p class="text-dim">This project is empty.</p>{/if}
         </Frame>
       {/if}

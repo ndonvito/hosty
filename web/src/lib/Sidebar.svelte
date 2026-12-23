@@ -27,6 +27,7 @@
   import Search from '@lucide/svelte/icons/search';
   import Settings from '@lucide/svelte/icons/settings';
   import Shield from '@lucide/svelte/icons/shield';
+  import ShieldCheck from '@lucide/svelte/icons/shield-check';
   import Sliders from '@lucide/svelte/icons/sliders-horizontal';
   import Terminal from '@lucide/svelte/icons/terminal';
   import User from '@lucide/svelte/icons/user-round';
@@ -64,7 +65,7 @@
         ]],
         ['Manage', [
           ...some(can.whole, ['/settings', 'Server settings', Settings]),
-          ...some(can.admin, ['/settings/upgrades', 'Upgrades', History], ['/settings/notifications', 'Notifications', Bell], ['/settings/team', 'Team', Users], ['/settings/activity', 'Activity', Activity]),
+          ...some(can.admin, ['/settings/security', 'Security', ShieldCheck], ['/settings/upgrades', 'Upgrades', History], ['/settings/notifications', 'Notifications', Bell], ['/settings/team', 'Team', Users], ['/settings/activity', 'Activity', Activity]),
           ['/settings/account', 'Account', User],
         ]],
       ].filter((g): g is [string, Item[]] => g[1].length > 0);
@@ -86,7 +87,7 @@
       ['Observe', [[`${a}/analytics`, 'Analytics', ChartLine], [`${a}/monitoring`, 'Monitoring', Gauge], [`${a}/logs`, 'Logs', ScrollText], ...command([`${a}/terminal`, 'Terminal', Terminal])]],
     ];
   });
-  const active = (href: string) => shared.path === href || (href === '/projects' && parts[0] === 'projects') || (href === '/' && ['new', 'templates', 'new-database'].includes(parts[0]));
+  const active = (href: string) => shared.path === href || (href === '/projects' && parts[0] === 'projects') || (href === '/settings/notifications' && shared.path.startsWith(href)) || (href === '/' && ['new', 'templates', 'new-database'].includes(parts[0]));
 
   const projects = $derived([{ value: '', label: 'All projects' }, ...(shared.overview?.projects ?? []).map((p) => ({ value: p.id, label: p.name }))]);
   /** The project this page belongs to: empty for pages about all of them, undefined while unknown. */

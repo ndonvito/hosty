@@ -52,6 +52,10 @@ pub struct App {
     pub auto_deploy: bool,
     pub watch_paths: String,
     pub cpu_limit: Option<f64>,
+    /// Send a message when it uses this much of the disk.
+    pub disk_warn_mb: Option<i64>,
+    /// Bytes, measured every hour.
+    pub disk_used: Option<i64>,
     pub mem_limit_mb: Option<i64>,
     pub shield: String,
     pub strategy: String,
@@ -59,6 +63,8 @@ pub struct App {
     pub compose: String,
     pub service: String,
     pub previews: bool,
+    /// Show visitors a saved copy while the app does not answer.
+    pub offline_copy: bool,
     pub parent_id: Option<String>,
     pub pr: Option<i64>,
     pub desired: String,
@@ -93,12 +99,15 @@ impl App {
             auto_deploy: r.get("auto_deploy")?,
             watch_paths: r.get("watch_paths")?,
             cpu_limit: r.get("cpu_limit")?,
+            disk_warn_mb: r.get("disk_warn_mb")?,
+            disk_used: r.get("disk_used")?,
             mem_limit_mb: r.get("mem_limit_mb")?,
             shield: r.get("shield")?,
             strategy: r.get("strategy")?,
             compose: r.get("compose")?,
             service: r.get("service")?,
             previews: r.get("previews")?,
+            offline_copy: r.get("offline_copy")?,
             parent_id: r.get("parent_id")?,
             pr: r.get("pr")?,
             desired: r.get("desired")?,
@@ -737,14 +746,15 @@ async fn prune_images(ctx: &Ctx, app: &str) -> Result<()> {
 pub async fn refresh_routes(ctx: &Ctx) -> Result<()> {
     // One at a time: an older view must never overwrite a newer one.
     let _turn = ctx.route_turn.lock().await;
-    let (apps, domains, panel) = ctx
+    let (apps, domains, gone, panel) = ctx
         .db
         .read(|c| {
             let apps = db::rows(c, "SELECT * FROM apps", [], App::from_row)?;
             let domains = db::rows(c, "SELECT app_id,host,https,redirect_to FROM domains", [], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?))
             })?;
-            Ok((apps, domains, db::get_setting(c, "panel_domain")?))
+            let gone = db::rows(c, "SELECT host,https FROM gone_hosts", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
+            Ok((apps, domains, gone, db::get_setting(c, "panel_domain")?))
         })
         .await?;
     let mut by_app = HashMap::new();
@@ -785,6 +795,7 @@ pub async fn refresh_routes(ctx: &Ctx) -> Result<()> {
             preset: Preset::parse(&a.shield),
             in_flight: counter,
             sent: ctx.stats.sent(&a.id),
+            copies: a.offline_copy,
         };
         by_app.insert(a.id, Arc::new(route));
     }
@@ -800,6 +811,13 @@ pub async fn refresh_routes(ctx: &Ctx) -> Result<()> {
     }
     if let Some(p) = panel.filter(|p| !p.is_empty()) {
         map.insert(p, Route { target: Target::Panel, https: true });
+    }
+    for (host, https) in gone {
+        // Another app can have taken over the address since.
+        let covered = host.split_once('.').is_some_and(|(_, d)| map.contains_key(&format!("*.{d}")));
+        if !covered {
+            map.entry(host).or_insert(Route { target: Target::Gone, https });
+        }
     }
     ctx.live().retain(|k, _| by_app.contains_key(k));
     *ctx.pids() = pids;
@@ -924,13 +942,29 @@ pub async fn delete(ctx: &Ctx, app: &App, with_data: bool) -> Result<()> {
     }
     cloudflare::forget(ctx, &app.id).await?;
     let id = app.id.clone();
+    let site = app.parent_id.is_none();
+    let (name, project) = (app.name.clone(), compose::is(app).then(|| compose::project(&app.slug)));
     let (images, volumes, deployments): (Vec<String>, Vec<String>, Vec<(String, String)>) = ctx
         .db
         .write(move |c| {
             let i = db::rows(c, "SELECT image FROM deployments WHERE app_id=? AND image<>''", [&id], |r| r.get(0))?;
             let v = db::rows(c, "SELECT docker_name FROM volumes WHERE app_id=?", [&id], |r| r.get(0))?;
             let d = db::rows(c, "SELECT id,status FROM deployments WHERE app_id=?", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            c.execute("DELETE FROM certs WHERE host IN (SELECT host FROM domains WHERE app_id=?)", [&id])?;
+            if !with_data {
+                for (volume, path) in db::rows(c, "SELECT docker_name,mount_path FROM volumes WHERE app_id=?", [&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    crate::disk::keep(c, &volume, &format!("{name}, {path}"))?;
+                }
+                if let Some(p) = project {
+                    crate::disk::keep(c, &p, &name)?;
+                    crate::disk::keep(c, &id, &name)?;
+                }
+            }
+            // Visitors of a deleted site read that it is gone. Its certificate
+            // stays until it expires, or browsers would show a warning instead.
+            if site {
+                c.execute("INSERT OR REPLACE INTO gone_hosts SELECT host,https,?2 FROM domains WHERE app_id=?1", params![id, now()])?;
+            }
+            c.execute("DELETE FROM certs WHERE host IN (SELECT host FROM domains WHERE app_id=?1) AND (?2=0 OR cert_pem='')", params![id, site])?;
             c.execute("DELETE FROM backup_plans WHERE kind='volume' AND target IN (SELECT docker_name FROM volumes WHERE app_id=?)", [&id])?;
             c.execute("DELETE FROM metrics WHERE target=?", [&id])?;
             c.execute("DELETE FROM apps WHERE id=?", [&id])?;
@@ -945,6 +979,7 @@ pub async fn delete(ctx: &Ctx, app: &App, with_data: bool) -> Result<()> {
     }
     refresh_routes(ctx).await?;
     ctx.stats.forget(&app.id);
+    ctx.copies.forget(&app.id).await;
     if compose::is(app) {
         compose::down(ctx, app, with_data).await?;
     }

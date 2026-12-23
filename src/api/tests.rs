@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     config::Config,
     deploy,
-    docker::{Engine, Managed, Owner, RunSpec, Running, Status, Terminal},
+    docker::{Engine, Managed, Owner, RunSpec, Running, Status, Terminal, Volume},
     proxy::{self, Entry},
 };
 use anyhow::bail;
@@ -33,6 +33,11 @@ struct Fake {
     next: AtomicUsize,
     broken: AtomicBool,
     history: Mutex<Vec<String>>,
+    /// With their sizes.
+    volumes: Mutex<Vec<(Volume, i64)>>,
+    written: Mutex<Vec<(Owner, i64)>>,
+    /// Containers of this app or database cannot be removed.
+    stuck: Mutex<String>,
 }
 impl Fake {
     fn note(&self, s: String) {
@@ -44,10 +49,13 @@ impl Fake {
 }
 /// Answers every request with the image name, and echoes some headers.
 async fn web(l: TcpListener, image: String) {
-    let app = Router::new().fallback(move |h: HeaderMap| async move {
+    let app = Router::new().fallback(move |u: Uri, h: HeaderMap| async move {
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("-").to_owned();
         assert!(!h.contains_key("cf-connecting-ip"), "a forged header reached the app");
-        format!("{image}|{}|{}|{}", get("x-forwarded-for"), get("x-forwarded-proto"), get("host"))
+        let text = format!("{image}|{}|{}|{}", get("x-forwarded-for"), get("x-forwarded-proto"), get("host"));
+        let kind = if ["/page", "/account", "/set-"].iter().any(|p| u.path().starts_with(p)) { "text/html" } else { "text/plain" };
+        let cookie = u.path().starts_with("/set-").then_some([("set-cookie", "a=b")]);
+        ([("content-type", kind)], cookie.map(axum::response::AppendHeaders), text)
     });
     _ = axum::serve(l, app).await;
 }
@@ -63,6 +71,7 @@ impl Engine for Fake {
         Ok(())
     }
     async fn remove_volume(&self, n: &str) -> Result<()> {
+        self.volumes.lock().unwrap().retain(|v| v.0.name != n);
         self.note(format!("remove volume {n}"));
         Ok(())
     }
@@ -103,6 +112,10 @@ impl Engine for Fake {
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
+        let stuck = self.stuck.lock().unwrap().clone();
+        if !stuck.is_empty() && self.containers.lock().unwrap().get(id).is_some_and(|c| c.spec.app == stuck || c.spec.database == stuck) {
+            bail!("Docker does not answer");
+        }
         self.note(format!("remove {id}"));
         if let Some(t) = self.containers.lock().unwrap().remove(id).and_then(|c| c.task) {
             t.abort();
@@ -124,6 +137,15 @@ impl Engine for Fake {
         let c = self.containers.lock().unwrap();
         let owner = |s: &RunSpec| if s.database.is_empty() { Owner::App(s.app.clone()) } else { Owner::Database(s.database.clone()) };
         Ok(c.iter().filter(|(_, c)| c.running).map(|(id, c)| Running { id: id.clone(), name: c.spec.name.clone(), owner: owner(&c.spec) }).collect())
+    }
+    async fn volumes(&self) -> Result<Vec<Volume>> {
+        Ok(self.volumes.lock().unwrap().iter().map(|v| v.0.clone()).collect())
+    }
+    async fn volume_size(&self, v: &Volume) -> Result<i64> {
+        Ok(self.volumes.lock().unwrap().iter().find(|x| x.0.name == v.name).map_or(0, |x| x.1))
+    }
+    async fn written(&self) -> Result<Vec<(Owner, i64)>> {
+        Ok(self.written.lock().unwrap().clone())
     }
     async fn pause(&self, id: &str) -> Result<()> {
         self.note(format!("pause {id}"));
@@ -505,7 +527,7 @@ async fn input_is_checked() {
 /// Every route is either listed here or refuses people without access.
 const OPEN: &[&str] = &["/api/state", "/api/setup", "/api/login", "/api/logout", "/api/invite", "/api/invite/accept", "/api/hooks/github", "/api/hooks/app/{id}", "/api/health"];
 /// Answers for anybody signed in, but only about their own account or projects.
-const FILTERED: &[&str] = &["/api/overview", "/api/analytics", "/api/engines", "/api/templates", "/api/git", "/api/account/password", "/api/account/totp", "/api/account/tokens", "/api/account/tokens/{id}"];
+const FILTERED: &[&str] = &["/api/overview", "/api/analytics", "/api/engines", "/api/templates", "/api/templates/{id}/images/{n}", "/api/git", "/api/account/password", "/api/account/totp", "/api/account/tokens", "/api/account/tokens/{id}"];
 fn all_routes() -> Vec<&'static str> {
     [include_str!("mod.rs"), include_str!("apps.rs"), include_str!("data.rs"), include_str!("server.rs"), include_str!("settings.rs"), include_str!("team.rs"), include_str!("templates.rs"), include_str!("terminal.rs")]
         .iter()
@@ -625,7 +647,6 @@ async fn databases_start_connect_and_keep_their_data() {
     let run: Vec<_> = s.docker.running().into_iter().filter(|r| !r.database.is_empty()).collect();
     assert_eq!((run.len(), run[0].memory_mb, run[0].publish), (1, Some(512), None));
     assert_eq!(s.call("PATCH", &path, json!({"public_port": 80})).await.0, 400);
-    assert_eq!(s.call("DELETE", &format!("/api/projects/{}", p.as_str().unwrap()), json!({})).await.0, 400);
 
     // A container that vanished comes back at the next start.
     let c = s.docker.databases().await.unwrap()[0].id.clone();
@@ -1102,6 +1123,177 @@ async fn a_new_version_is_told_once() {
     assert_eq!(titles, ["hosty 98.0.0 is available", "hosty 99.0.0 is available"]);
 }
 
+fn made(name: &str, compose: Option<&str>, ours: bool) -> Volume {
+    Volume { name: name.into(), compose: compose.map(Into::into), ours, path: name.into() }
+}
+
+#[tokio::test]
+async fn projects_go_with_everything_in_them() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    s.ok("POST", &format!("/api/apps/{app}/volumes"), json!({"mount_path": "/data"})).await;
+    let volume = s.ok("GET", &format!("/api/apps/{app}"), json!({})).await["volumes"][0]["docker_name"].as_str().unwrap().to_owned();
+    let project = s.ok("GET", "/api/overview", json!({})).await["projects"][0]["id"].as_str().unwrap().to_owned();
+    let page = format!("/api/projects/{project}");
+    let db = s.ok("POST", "/api/databases", json!({"project_id": project, "name": "Orders", "engine": "postgres"})).await["id"].as_str().unwrap().to_owned();
+    let info = async || s.ok("GET", &format!("/api/databases/{db}"), json!({})).await["database"].clone();
+    for _ in 0..100 {
+        if !info().await["container_id"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let data = info().await["docker_volume"].as_str().unwrap().to_owned();
+    *s.docker.volumes.lock().unwrap() =
+        vec![(made(&volume, None, true), 5), (made(&data, None, true), 7), (made("hosty-old_x", Some("hosty-old"), false), 3), (made("somebody-elses", None, false), 9), (made("other_x", Some("other"), false), 9)];
+    let kept = async || s.ok("GET", "/api/kept", json!({})).await;
+    assert_eq!(kept().await.as_array().unwrap().len(), 1, "only what nothing uses: {}", kept().await);
+    assert_eq!(s.call("DELETE", &format!("/api/kept/{volume}"), json!({})).await.0, 400, "in use");
+    assert_eq!(s.call("DELETE", "/api/kept/somebody-elses", json!({})).await.0, 400, "not ours");
+
+    // One part fails: the project stays with what is left.
+    *s.docker.stuck.lock().unwrap() = db.clone();
+    let (st, e) = s.call("DELETE", &page, json!({})).await;
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("Orders could not be deleted"), "{e}");
+    let o = s.ok("GET", "/api/overview", json!({})).await;
+    assert_eq!((o["projects"].as_array().unwrap().len(), o["databases"].as_array().unwrap().len(), o["apps"].as_array().unwrap().len()), (1, 1, 0));
+    s.docker.stuck.lock().unwrap().clear();
+    s.ok("DELETE", &page, json!({})).await;
+    assert_eq!(s.call("DELETE", &page, json!({})).await.0, 404);
+    assert!(s.docker.running().is_empty());
+
+    // The data is still there, with the name of what it belonged to.
+    let all = kept().await;
+    let labels: Vec<_> = all.as_array().unwrap().iter().map(|k| (k["label"].as_str().unwrap_or("-").to_owned(), k["size"].as_i64().unwrap())).collect();
+    assert_eq!(labels, [("Database Orders".to_owned(), 7), ("My Site!, /data".to_owned(), 5), ("-".to_owned(), 3)]);
+    s.ok("DELETE", &format!("/api/kept/{data}"), json!({})).await;
+    assert_eq!(kept().await.as_array().unwrap().len(), 2);
+
+    // It was the only project; the next app makes a new one.
+    assert_eq!(s.call("POST", "/api/apps", json!({"project_id": project, "name": "a", "image": "nginx:1"})).await.0, 400);
+    let id = s.ok("POST", "/api/apps", json!({"project_id": "", "name": "New", "image": "nginx:1"})).await["id"].as_str().unwrap().to_owned();
+    let o = s.ok("GET", "/api/overview", json!({})).await;
+    assert_eq!(o["projects"][0]["name"], "My project");
+    s.ok("POST", &format!("/api/apps/{id}/volumes"), json!({"mount_path": "/data"})).await;
+    let volume = s.ok("GET", &format!("/api/apps/{id}"), json!({})).await["volumes"][0]["docker_name"].as_str().unwrap().to_owned();
+    s.docker.volumes.lock().unwrap().push((made(&volume, None, true), 1));
+    s.ok("DELETE", &format!("/api/projects/{}?delete_data=true", o["projects"][0]["id"].as_str().unwrap()), json!({})).await;
+    assert!(!kept().await.to_string().contains(&volume));
+}
+
+#[tokio::test]
+async fn owners_delete_their_projects_and_no_others() {
+    let s = Server::new().await;
+    let (hidden, _) = s.app(json!({})).await;
+    let first = s.ok("GET", "/api/overview", json!({})).await["projects"][0]["id"].clone();
+    let mut ids = vec![];
+    for name in ["Mine", "Shared"] {
+        let p = s.ok("POST", "/api/projects", json!({"name": name})).await["id"].as_str().unwrap().to_owned();
+        let a = s.ok("POST", "/api/apps", json!({"project_id": p, "name": name, "image": "nginx:1"})).await["id"].as_str().unwrap().to_owned();
+        ids.push((p, a));
+    }
+    let [(mine, my_app), (shared, shared_app)] = &ids[..] else { unreachable!() };
+    let invite = |role: &str, projects: Value, owns: Value| json!({"email": "o@example.com", "role": role, "projects": projects, "owns": owns});
+    for bad in [invite("viewer", json!([mine]), json!([mine])), invite("deployer", json!([shared]), json!([mine])), invite("admin", Value::Null, json!([mine]))] {
+        assert_eq!(s.call("POST", "/api/team/invites", bad).await.0, 400);
+    }
+    let link = s.ok("POST", "/api/team/invites", invite("deployer", json!([mine, shared]), json!([mine]))).await;
+    let token = link["path"].as_str().unwrap().split('#').nth(1).unwrap().to_owned();
+    let admin = std::mem::take(&mut *s.cookie.lock().unwrap());
+    s.ok("POST", "/api/invite/accept", json!({"token": token, "password": "battery staple"})).await;
+    assert_eq!(s.ok("GET", "/api/state", json!({})).await["user"]["owns"], json!([mine]));
+    for (path, want) in [
+        (format!("/api/projects/{shared}"), 403),
+        (format!("/api/apps/{shared_app}"), 403),
+        (format!("/api/projects/{}", first.as_str().unwrap()), 404),
+        (format!("/api/apps/{hidden}"), 404),
+        ("/api/kept/x".into(), 403),
+        (format!("/api/apps/{my_app}"), 200),
+        (format!("/api/projects/{mine}"), 200),
+    ] {
+        assert_eq!(s.call("DELETE", &path, json!({})).await.0, want, "{path}");
+    }
+    // Somebody who becomes a viewer owns nothing.
+    *s.cookie.lock().unwrap() = admin;
+    let team = s.ok("GET", "/api/team", json!({})).await;
+    let id = team["users"].as_array().unwrap().iter().find(|u| u["email"] == "o@example.com").unwrap()["id"].as_str().unwrap().to_owned();
+    s.ok("PATCH", &format!("/api/team/{id}"), json!({"role": "deployer", "projects": null, "owns": [shared]})).await;
+    s.ok("PATCH", &format!("/api/team/{id}"), json!({"role": "viewer", "projects": null})).await;
+    let team = s.ok("GET", "/api/team", json!({})).await;
+    assert_eq!(team["users"].as_array().unwrap().iter().find(|u| u["id"] == id.as_str()).unwrap()["owns"], json!([]));
+}
+
+#[tokio::test]
+async fn betas_are_offered_only_when_asked_for() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let releases = format!("http://{}", l.local_addr().unwrap());
+    let r = Router::new().route("/latest/download/VERSION", get(async || "98.0.0\n")).route("/download/beta/VERSION", get(async || "99.0.0-beta.2\n"));
+    tokio::spawn(async move { axum::serve(l, r).await });
+    let cfg = Config { releases, ..Config::load().unwrap() };
+    assert_eq!(crate::upgrade::latest(&cfg, false).await.unwrap(), "98.0.0");
+    assert_eq!(crate::upgrade::latest(&cfg, true).await.unwrap(), "99.0.0-beta.2");
+    // Without any beta release, the finished one is offered.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = Config { releases: format!("http://{}", l.local_addr().unwrap()), ..cfg };
+    tokio::spawn(async move { axum::serve(l, Router::new().route("/latest/download/VERSION", get(async || "98.0.0"))).await });
+    assert_eq!(crate::upgrade::latest(&cfg, true).await.unwrap(), "98.0.0");
+
+    let s = Server::new().await;
+    assert_eq!(s.ok("GET", "/api/upgrade", json!({})).await["beta"], false);
+    crate::upgrade::set_beta(&s.ctx, true).await.unwrap();
+    s.ctx.db.set_setting("latest_version", "99.0.0-beta.2".into()).await.unwrap();
+    assert_eq!(s.ok("GET", "/api/upgrade", json!({})).await["beta"], true);
+    crate::upgrade::set_beta(&s.ctx, false).await.unwrap();
+    assert!(s.ok("GET", "/api/state", json!({})).await["upgrade"].is_null(), "a beta found before is no longer offered");
+}
+
+#[tokio::test]
+async fn apps_that_fill_the_disk_are_told_about_once() {
+    const MB: i64 = 1_048_576;
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/x", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, Router::new().route("/x", post(async move |Json(v): Json<Value>| g.lock().unwrap().push(v)))).await });
+    let s = Server::new().await;
+    s.ok("POST", "/api/channels", json!({"kind": "webhook", "name": "Mine", "events": ["disk"], "projects": null, "url": url})).await;
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    let page = format!("/api/apps/{app}");
+    s.ok("POST", &format!("{page}/volumes"), json!({"mount_path": "/data"})).await;
+    let volume = s.ok("GET", &page, json!({})).await["volumes"][0]["docker_name"].as_str().unwrap().to_owned();
+    let slug = s.ok("GET", &page, json!({})).await["app"]["slug"].as_str().unwrap().to_owned();
+    assert_eq!(s.call("PATCH", &page, json!({"disk_warn_mb": 0})).await.0, 400);
+    s.ok("PATCH", &page, json!({"disk_warn_mb": 100})).await;
+    got.lock().unwrap().clear();
+    for mb in [50, 120, 130, 95, 40, 200] {
+        *s.docker.volumes.lock().unwrap() =
+            vec![(made(&volume, None, true), (mb - 2) * MB), (made("x", Some(&format!("hosty-{slug}")), false), MB), (made("somebody-elses", None, false), 9000 * MB)];
+        *s.docker.written.lock().unwrap() = vec![(Owner::App(app.clone()), MB), (Owner::None, 9000 * MB)];
+        crate::disk::measure(&s.ctx).await.unwrap();
+        assert_eq!(s.ok("GET", &page, json!({})).await["app"]["disk_used"], mb * MB);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let levels: Vec<_> = got.lock().unwrap().iter().map(|v| v["level"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(levels, ["bad", "good", "bad"]);
+    // Another limit starts anew.
+    s.ok("PATCH", &page, json!({"disk_warn_mb": 150})).await;
+    crate::disk::measure(&s.ctx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(got.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn the_first_steps_disappear() {
+    let s = Server::new().await;
+    let c = s.ok("GET", "/api/checklist", json!({})).await;
+    assert_eq!(c, json!({"hidden": false, "address": false, "security": false, "messages": false, "backups": false}));
+    s.ok("DELETE", "/api/checklist", json!({})).await;
+    assert_eq!(s.ok("GET", "/api/checklist", json!({})).await["hidden"], true);
+    assert_eq!(s.call("POST", "/api/security/ssh/reboot", json!({})).await.0, 400);
+}
+
 #[tokio::test]
 async fn visitors_get_a_readable_error_page() {
     let s = Server::new().await;
@@ -1116,6 +1308,59 @@ async fn visitors_get_a_readable_error_page() {
     s.ok("POST", &format!("/api/apps/{app}/actions/stop"), json!({})).await;
     let (status, body) = s.visit(HOST, "/").await;
     assert!(status == 503 && body.contains("This site is offline") && body.contains("http-equiv=refresh"), "{status} {body}");
+}
+
+#[tokio::test]
+async fn visitors_see_a_copy_while_an_app_is_offline() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    let dir = s.ctx.cfg.data_dir.join("copies").join(&app);
+    let saved = |n: usize| {
+        let dir = dir.clone();
+        async move {
+            for _ in 0..100 {
+                if std::fs::read_dir(&dir).map_or(0, |d| d.flatten().filter(|f| f.path().extension().is_none()).count()) == n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("not {n} copies");
+        }
+    };
+    let ask = |path: &str, cookie: &str| s.web.get(format!("http://{}{path}", s.http)).header("host", HOST).header("cookie", cookie.to_owned()).send();
+    // Only the first of these is the same for everybody.
+    s.visit(HOST, "/page").await;
+    ask("/account", "session=1").await.unwrap();
+    s.visit(HOST, "/page2?id=7").await;
+    s.visit(HOST, "/set-cookie").await;
+    saved(1).await;
+    s.ok("POST", &format!("/api/apps/{app}/actions/stop"), json!({})).await;
+    let r = ask("/page?utm_source=x", "session=1").await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["cache-control"].to_str().unwrap()), (503, "no-store"));
+    let body = r.text().await.unwrap();
+    assert!(body.contains("You see a copy from") && !body.contains("This site is offline</h1>"), "{body}");
+    for path in ["/account", "/page2?id=7", "/set-cookie", "/page?id=1", "/other"] {
+        assert!(s.visit(HOST, path).await.1.contains("<h1>This site is offline</h1>"), "{path}");
+    }
+    // Turned off, the copies are gone for good.
+    let set = async |on: bool| s.ok("PATCH", &format!("/api/apps/{app}"), json!({"offline_copy": on})).await;
+    set(false).await;
+    assert!(!dir.exists());
+    set(true).await;
+    assert!(s.visit(HOST, "/page").await.1.contains("<h1>This site is offline</h1>"));
+
+    // A deleted site says so, until somebody uses its address again.
+    s.ok("POST", &format!("/api/apps/{app}/actions/start"), json!({})).await;
+    s.visit(HOST, "/page").await;
+    saved(1).await;
+    s.ok("DELETE", &format!("/api/apps/{app}"), json!({})).await;
+    assert!(!dir.exists());
+    let (status, body) = s.visit(HOST, "/page").await;
+    assert!(status == 410 && body.contains("This site was removed") && !body.contains("http-equiv=refresh"), "{status} {body}");
+    let (_, d) = s.app(json!({})).await;
+    s.wait(&d).await;
+    assert_eq!(s.visit(HOST, "/page").await.0, 200);
 }
 
 /// Not a test: serves the dashboard with fake containers, for trying the

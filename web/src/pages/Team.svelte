@@ -7,7 +7,7 @@
   import Page from '../lib/Page.svelte';
   import { attempt, shared } from '../lib/state.svelte';
 
-  interface Member { id: string; email: string; role: Role; totp: boolean; created_at: number; projects: string[] | null }
+  interface Member { id: string; email: string; role: Role; totp: boolean; created_at: number; projects: string[] | null; owns: string[] }
   let team = $state<{ users: Member[]; invites: { email: string; role: Role; expires_at: number }[] }>();
   let projects = $state<Project[]>([]);
   const load = () => attempt(async () => { [team, { projects }] = await Promise.all([get<NonNullable<typeof team>>('/team'), get<Overview>('/overview')]); });
@@ -27,6 +27,10 @@
   let chosen = $state<Role>('viewer');
   let limited = $state(false);
   let only = $state<string[]>([]);
+  let owns = $state<string[]>([]);
+  /** Projects this person can see, and so could own. */
+  const seen = $derived(projects.filter((p) => !limited || only.includes(p.id)));
+  const owned = (m: Member) => projects.filter((p) => m.owns.includes(p.id)).map((p) => p.name).join(', ');
   let link = $state('');
   let sent = $state('');
   function edit(m?: Member) {
@@ -35,10 +39,11 @@
     chosen = m?.role ?? 'viewer';
     limited = !!m?.projects;
     only = [...(m?.projects ?? [])];
+    owns = [...(m?.owns ?? [])];
     form.open();
   }
   async function save() {
-    const body = { role: chosen, projects: chosen !== 'admin' && limited ? only : null };
+    const body = { role: chosen, projects: chosen !== 'admin' && limited ? only : null, owns: chosen === 'deployer' ? owns.filter((o) => seen.some((p) => p.id === o)) : [] };
     if (editing) await api('PATCH', `/team/${editing.id}`, body);
     else {
       link = location.origin + (await api<{ path: string }>('POST', '/team/invites', { email, ...body })).path;
@@ -62,7 +67,7 @@
       <ul class="rows">
         {#each team.users as m (m.id)}
           <li class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-            <div class="min-w-0"><p class="font-medium wrap-anywhere">{m.email}{m.id === shared.user?.id ? ' (you)' : ''}</p><p class="text-[0.8125rem] text-dim">{role(m.role)} · {access(m)}{m.totp ? ' · two-factor login' : ''}</p></div>
+            <div class="min-w-0"><p class="font-medium wrap-anywhere">{m.email}{m.id === shared.user?.id ? ' (you)' : ''}</p><p class="text-[0.8125rem] text-dim">{role(m.role)} · {access(m)}{owned(m) ? ` · owns ${owned(m)}` : ''}{m.totp ? ' · two-factor login' : ''}</p></div>
             {#if m.id !== shared.user?.id}<div class="flex gap-2"><button class="btn" onclick={() => edit(m)}>Change</button><button class="btn" onclick={() => { editing = m; drop.open(); }}>Remove</button></div>{/if}
           </li>
         {/each}
@@ -94,6 +99,9 @@
       <label class="flex items-center gap-2.5"><input type="radio" value={true} bind:group={limited} /> Only these</label>
       {#if limited}<MultiSelect label="Projects" required placeholder="Choose projects" options={projects.map((p) => ({ value: p.id, label: p.name }))} bind:value={only} />{/if}
     </fieldset>
+  {/if}
+  {#if chosen === 'deployer' && seen.length}
+    <div class="field"><label for="own">Owner of</label><MultiSelect id="own" placeholder="No project" options={seen.map((p) => ({ value: p.id, label: p.name }))} bind:value={owns} /><p class="hint">Owners may also delete the project and what is in it. Otherwise only admins can.</p></div>
   {/if}
 </Dialog>
 <Dialog bind:this={drop} bad title="Remove {editing?.email}?" action="Remove" onsubmit={async () => { await api('DELETE', `/team/${editing?.id}`); await load(); }}>

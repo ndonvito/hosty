@@ -300,73 +300,46 @@ EOF
   die "hosty did not start"
 }
 
+# Each step is done by packaging/lib/harden, which the panel uses too.
 secure() {
   say "Securing the server"
-  apt-get -qq -o DPkg::Lock::Timeout=300 install -y ufw fail2ban python3-systemd unattended-upgrades >/dev/null
-
-  # Every port where SSH listens now, whatever the configuration says.
-  local ports p
-  ports=$({
-    sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'
-    ss -Hltnp | awk '/"sshd"/ {n = split($4, a, ":"); print a[n]}'
-  } | sort -un)
-  if [[ -z $ports ]]; then
-    note "firewall skipped: cannot tell which port SSH uses"
-  else
-    for p in $ports 80 443 8443; do ufw allow "$p/tcp" >/dev/null; done
-    ufw default deny incoming >/dev/null
-    ufw default allow outgoing >/dev/null
-    ufw --force enable >/dev/null
-    note "firewall: only ports $(echo $ports) (SSH), 80, 443 and 8443 are open"
+  local h=/usr/local/lib/hosty/harden
+  if [[ ! -x $h ]]; then
+    note "skipped: this version of hosty has no $h"
+    return
   fi
-
-  install -m 644 "$WORK/packaging/fail2ban-filter.conf" /etc/fail2ban/filter.d/hosty.conf
-  sed "s/@SSH_PORTS@/$(echo ${ports:-ssh} | tr ' ' ',')/" "$WORK/packaging/fail2ban-jail.conf" >/etc/fail2ban/jail.d/hosty.conf
-  systemctl enable -q fail2ban
-  systemctl restart fail2ban
-  note "fail2ban: guards SSH and the hosty login"
-
-  cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
-APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "1";
-EOF
-  note "security updates: installed automatically"
+  if $h firewall on; then
+    note "firewall: only ports $(ssh_ports) (SSH), 80, 443 and 8443 are open"
+  fi
+  if $h fail2ban on; then note "fail2ban: guards SSH and the hosty login"; fi
+  if $h updates on; then note "security updates: installed automatically"; fi
   touch /etc/hosty/hardened
-  ssh_keys_only
+  ssh_keys_only $h
 }
+ssh_ports() { /usr/local/lib/hosty/harden status | jq -r '.firewall.ssh_ports | join(" ")'; }
 
-# Turns off SSH passwords, but only when a key is there, and it turns them on
-# again after 10 minutes unless somebody confirms that logging in still works.
+# Turns off SSH passwords, but only when a key is there. They come back after 10
+# minutes unless somebody confirms that logging in still works.
 ssh_keys_only() {
-  local conf=/etc/ssh/sshd_config.d/00-hosty.conf user=${SUDO_USER:-root} home
-  [[ ! -f $conf ]] || return 0
-  home=$(getent passwd "$user" | cut -d: -f6)
-  if ! grep -qsE '^[^#]*(ssh-|ecdsa-|sk-)' "$home/.ssh/authorized_keys"; then
-    note "SSH passwords stay on: $user has no SSH key yet. Add one, then run this again with --harden."
-    rm -f /etc/hosty/hardened
-    return 0
-  fi
-  if ! grep -qi '^passwordauthentication yes' <<<"$(sshd -T)"; then
-    note "SSH: passwords are already off"
-    return 0
-  fi
-  mkdir -p /etc/ssh/sshd_config.d
-  printf '# Written by hosty\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' >"$conf"
-  if ! sshd -t || ! grep -qi '^passwordauthentication no' <<<"$(sshd -T)"; then
-    rm -f "$conf"
-    note "SSH passwords stay on: the SSH configuration did not accept the change"
-    return 0
-  fi
-  systemctl stop hosty-ssh-revert.timer 2>/dev/null || true
-  systemd-run -q --unit=hosty-ssh-revert --on-active=10min \
-    /bin/sh -c "rm -f $conf; systemctl reload ssh"
-  systemctl reload ssh
+  local h=$1 s user=${SUDO_USER:-root}
+  s=$($h status)
+  case $(jq -r .ssh.state <<<"$s") in
+    keys) note "SSH: passwords are already off"; return ;;
+    trial) ;;
+    *)
+      if ! jq -e --arg u "$user" '.ssh.admins | any(.name == $u and .key)' <<<"$s" >/dev/null; then
+        note "SSH passwords stay on: $user has no SSH key yet. Add one, then turn them off in the panel under Security."
+        return
+      fi
+      $h ssh on || return 0
+      ;;
+  esac
   note "SSH: passwords are off, only keys work"
   if ask "Open a second terminal and log in with SSH. Did it work?"; then
-    systemctl stop hosty-ssh-revert.timer
+    $h ssh keep
   else
-    note "Passwords come back in 10 minutes. To keep them off, log in again and run:"
-    note "  sudo systemctl stop hosty-ssh-revert.timer"
+    note "Passwords come back in 10 minutes. To keep them off, log in again and confirm it"
+    note "in the panel under Security, or run:  sudo $h ssh keep"
   fi
 }
 

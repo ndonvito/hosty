@@ -74,6 +74,15 @@ pub fn project(u: &User, id: &str) -> Result<(), ApiError> {
     if u.may_see(id) { Ok(()) } else { Err(not_found()) }
 }
 
+/// For deleting: only admins and the owners of the project.
+pub fn owner(u: &User, id: &str) -> Result<(), ApiError> {
+    project(u, id)?;
+    if u.may_delete(id) {
+        return Ok(());
+    }
+    Err(ApiError(StatusCode::FORBIDDEN, "only admins and the owners of this project can delete it or what is in it".into()))
+}
+
 async fn signed_in(headers: &HeaderMap, agent: Option<&mcp::Agent>, ctx: &Ctx, need: Role) -> Result<User, ApiError> {
     let denied = || ApiError(StatusCode::UNAUTHORIZED, "please sign in".into());
     let user = match agent {

@@ -1,6 +1,6 @@
 //! Account, Git connections, protection and server settings.
 use super::*;
-use crate::{certs, git, net, shield};
+use crate::{certs, databases, deploy, git, net, shield};
 use axum::{
     Extension,
     extract::{Path, Query},
@@ -150,17 +150,56 @@ async fn project_rename(State(ctx): Cx, Admin(_): Admin, Path(id): Path<String>,
         .await?;
     ok()
 }
-async fn project_delete(State(ctx): Cx, Admin(_): Admin, Path(id): Path<String>) -> Out {
+/// The project for something new. Without any project, the first one is made.
+pub fn project_for(c: &rusqlite::Connection, id: &str) -> Result<String> {
+    let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)", [id], |r| r.get(0))?;
+    if exists {
+        return Ok(id.into());
+    }
+    let none: bool = c.query_row("SELECT NOT EXISTS(SELECT 1 FROM projects)", [], |r| r.get(0))?;
+    ensure!(none && id.is_empty(), "that project no longer exists");
+    let id = crypto::id();
+    c.execute("INSERT INTO projects(id,name,created_at) VALUES (?,'My project',?)", params![id, now()])?;
+    Ok(id)
+}
+#[derive(Deserialize)]
+struct RemoveProject {
+    #[serde(default)]
+    delete_data: bool,
+}
+/// Deletes a project with everything in it. When one part fails, the project
+/// stays with what is left, so that it can be tried again.
+async fn project_delete(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Query(q): Query<RemoveProject>) -> Out {
+    owner(&u, &id)?;
+    let i = id.clone();
+    let (name, apps, databases) = ctx
+        .db
+        .read(move |c| {
+            let name: Option<String> = c.query_row("SELECT name FROM projects WHERE id=?", [&i], |r| r.get(0)).optional()?;
+            // Previews go with their app.
+            let apps = db::rows(c, "SELECT * FROM apps WHERE project_id=? AND parent_id IS NULL ORDER BY created_at", [&i], deploy::App::from_row)?;
+            let databases = db::rows(c, "SELECT * FROM databases WHERE project_id=? ORDER BY created_at", [&i], databases::Database::from_row)?;
+            Ok((name, apps, databases))
+        })
+        .await?;
+    let name = name.ok_or_else(not_found)?;
+    let stuck = |what: &str| format!("{what} could not be deleted, so the project is still there with what is left. Try again");
+    // Apps first, because they use the databases.
+    for a in &apps {
+        deploy::delete(&ctx, a, q.delete_data).await.with_context(|| stuck(&a.name))?;
+    }
+    for d in &databases {
+        databases::delete(&ctx, d, q.delete_data).await.with_context(|| stuck(&d.name))?;
+    }
     ctx.db
         .write(move |c| {
-            let n: i64 = c.query_row("SELECT count(*) FROM apps WHERE project_id=?", [&id], |r| r.get(0))?;
-            ensure!(n == 0, "delete the project's apps first");
-            let n: i64 = c.query_row("SELECT count(*) FROM databases WHERE project_id=?", [&id], |r| r.get(0))?;
-            ensure!(n == 0, "delete the project's databases first");
+            let new: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE project_id=?1) OR EXISTS(SELECT 1 FROM databases WHERE project_id=?1)", [&id], |r| r.get(0))?;
+            ensure!(!new, "something was added to this project meanwhile, so it is still there");
             c.execute("DELETE FROM projects WHERE id=?", [id])?;
             Ok(())
         })
         .await?;
+    audit(&ctx, &u, &v, if q.delete_data { "deleted project and its data" } else { "deleted project" }, &name).await?;
     ok()
 }
 

@@ -1,14 +1,18 @@
-//! Ready-made apps, each built from an image, volumes and maybe a database.
+//! Templates: apps that are ready to install, each built from an image, volumes and maybe a database.
 use super::*;
 use crate::{
     databases::{self, Database, New},
-    deploy,
+    deploy, git,
 };
 use axum::{Extension, extract::Path};
-use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 pub fn routes() -> Router<Arc<Ctx>> {
-    Router::new().route("/api/templates", get(list)).route("/api/templates/{id}", post(install))
+    Router::new().route("/api/templates", get(list)).route("/api/templates/{id}", get(info).post(install)).route("/api/templates/{id}/images/{n}", get(image))
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -16,7 +20,12 @@ pub struct Template {
     id: String,
     pub name: String,
     text: String,
+    about: String,
     website: String,
+    /// Where it is developed on GitHub.
+    repo: String,
+    /// Addresses of screenshots. The panel gets them through hosty.
+    images: Vec<String>,
     pub image: String,
     port: u16,
     #[serde(default)]
@@ -75,9 +84,58 @@ async fn list(State(ctx): Cx, _: Viewer) -> Out {
         let (fits, why) = fit(t, memory, disk);
         v["fits"] = json!(fits);
         v["why"] = json!(why);
+        v["images"] = json!(t.images.len());
         v
     });
     Ok(Json(all.collect()))
+}
+
+/// What GitHub said last, and when.
+static NEWS: LazyLock<Mutex<HashMap<&str, (Instant, Value)>>> = LazyLock::new(Mutex::default);
+
+/// The newest release. GitHub answers only 60 questions an hour, so it is asked
+/// when somebody wants to know, and seldom.
+async fn info(State(ctx): Cx, _: Viewer, Path(id): Path<String>) -> Out {
+    let t = ALL.iter().find(|t| t.id == id).ok_or_else(not_found)?;
+    let known = NEWS.lock().unwrap_or_else(|e| e.into_inner()).get(t.id.as_str()).cloned();
+    if let Some((at, v)) = known
+        && at.elapsed() < Duration::from_secs(if v["at"].is_null() { 300 } else { 6 * 3600 })
+    {
+        return Ok(Json(v));
+    }
+    let ask = async |path: String| git::github(&ctx, reqwest::Method::GET, &path, "", None).await;
+    let v = match ask(format!("/repos/{}/releases/latest", t.repo)).await.map(|r| json!({"version": r["tag_name"], "at": r["published_at"]})) {
+        Ok(v) => v,
+        // Not everybody makes releases there.
+        Err(_) => match ask(format!("/repos/{}", t.repo)).await {
+            Ok(r) => json!({"version": null, "at": r["pushed_at"]}),
+            Err(e) => {
+                tracing::info!("cannot ask GitHub about {}: {e:#}", t.name);
+                json!({"version": null, "at": null})
+            }
+        },
+    };
+    NEWS.lock().unwrap_or_else(|e| e.into_inner()).insert(&t.id, (Instant::now(), v.clone()));
+    Ok(Json(v))
+}
+
+const MAX_IMAGE: usize = 4 << 20;
+/// A screenshot from the project's own site. It comes through hosty, so the
+/// panel needs nothing from elsewhere and nobody there learns who looks at it.
+async fn image(State(ctx): Cx, _: Viewer, Path((id, n)): Path<(String, usize)>) -> Result<Response, ApiError> {
+    let url = ALL.iter().find(|t| t.id == id).and_then(|t| t.images.get(n)).ok_or_else(not_found)?;
+    let mut r = ctx.web.get(url).send().await.and_then(reqwest::Response::error_for_status).context("this picture is not available")?;
+    let given = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    // Never something that could run in the panel.
+    let kind = ["image/png", "image/jpeg", "image/webp"].into_iter().find(|k| given.starts_with(k)).context("this is not a picture")?;
+    let mut all = vec![];
+    while let Some(part) = r.chunk().await.context("this picture is not available")? {
+        if all.len() + part.len() > MAX_IMAGE {
+            return Err(ApiError(StatusCode::BAD_GATEWAY, "this picture is too large".into()));
+        }
+        all.extend_from_slice(&part);
+    }
+    Ok(([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "private, max-age=604800")], all).into_response())
 }
 
 #[derive(Deserialize)]
@@ -93,8 +151,7 @@ async fn install(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<
     let (app, database) = ctx
         .db
         .write(move |c| {
-            let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)", [&b.project_id], |r| r.get(0))?;
-            ensure!(exists, "that project no longer exists");
+            let project = settings::project_for(c, &b.project_id)?;
             let (base, id) = (apps::slugify(&n), crypto::id());
             let mut slug = base.clone();
             while c.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE slug=?1) OR EXISTS(SELECT 1 FROM databases WHERE slug=?1)", [&slug], |r| r.get::<_, bool>(0))? {
@@ -103,7 +160,7 @@ async fn install(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<
             let host = c2.cfg.default_host(&slug);
             c.execute(
                 "INSERT INTO apps(id,project_id,name,slug,source_kind,image,port,start_cmd,health_path,health_timeout,webhook_secret,created_at) VALUES (?,?,?,?,'image',?,?,?,?,600,?,?)",
-                params![id, b.project_id, n, slug, t.image, t.port, t.start_cmd, t.health_path, crypto::token(), now()],
+                params![id, project, n, slug, t.image, t.port, t.start_cmd, t.health_path, crypto::token(), now()],
             )?;
             c.execute("INSERT INTO domains(id,app_id,host,https,created_at) VALUES (?,?,?,0,?)", params![crypto::id(), id, host, now()])?;
             for path in &t.volumes {
@@ -113,7 +170,7 @@ async fn install(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<
             let db = if t.database.is_empty() {
                 None
             } else {
-                let new = New { project: b.project_id.clone(), name: format!("{n} database"), slug: format!("{slug}-db"), engine: t.database.clone(), version: String::new(), memory: None };
+                let new = New { project: project.clone(), name: format!("{n} database"), slug: format!("{slug}-db"), engine: t.database.clone(), version: String::new(), memory: None };
                 Some(databases::insert(&c2, c, &new)?)
             };
             for (k, v) in &t.env {
@@ -178,6 +235,7 @@ mod check {
             assert!(t.database.is_empty() || databases::engine(&t.database).is_ok(), "{}", t.id);
             assert!(!t.database.is_empty() || t.env.values().all(|v| !v.contains("{db.")), "{}", t.id);
             assert!(t.volumes.iter().all(|v| v.starts_with('/')) && t.website.starts_with("https://"), "{}", t.id);
+            assert!(t.repo.split('/').count() == 2 && !t.about.is_empty() && t.images.iter().all(|i| i.starts_with("https://")), "{}", t.id);
         }
     }
 }

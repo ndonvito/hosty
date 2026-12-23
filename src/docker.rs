@@ -19,11 +19,12 @@ use bollard::{
     },
 };
 use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
-use std::{collections::HashMap, net::IpAddr, pin::Pin, time::Duration};
+use std::{collections::HashMap, net::IpAddr, path::PathBuf, pin::Pin, time::Duration};
 
 pub const LABEL_APP: &str = "hosty.app";
 pub const LABEL_DEPLOYMENT: &str = "hosty.deployment";
 pub const LABEL_DATABASE: &str = "hosty.database";
+const LABEL_VOLUME: &str = "hosty.volume";
 
 #[derive(Clone, Debug, Default)]
 pub struct RunSpec {
@@ -67,12 +68,22 @@ pub struct Running {
     pub name: String,
     pub owner: Owner,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Owner {
     App(String),
     Database(String),
     /// Not made by hosty.
     None,
+}
+/// A volume on this server's own disk.
+#[derive(Clone, Debug)]
+pub struct Volume {
+    pub name: String,
+    /// The Compose project that made it.
+    pub compose: Option<String>,
+    /// Made by hosty for an app or a database.
+    pub ours: bool,
+    pub path: PathBuf,
 }
 /// An open shell inside a container.
 pub struct Terminal {
@@ -97,6 +108,11 @@ pub trait Engine: Send + Sync {
     async fn list(&self) -> Result<Vec<Managed>>;
     async fn databases(&self) -> Result<Vec<Managed>>;
     async fn running(&self) -> Result<Vec<Running>>;
+    async fn volumes(&self) -> Result<Vec<Volume>>;
+    /// Slow: every file is looked at.
+    async fn volume_size(&self, v: &Volume) -> Result<i64>;
+    /// Bytes that containers wrote outside their volumes.
+    async fn written(&self) -> Result<Vec<(Owner, i64)>>;
     /// Whether containers go on while Docker itself restarts.
     async fn keeps_containers(&self) -> bool;
     async fn pause(&self, id: &str) -> Result<()>;
@@ -126,6 +142,15 @@ fn missing(e: &DockerError) -> bool {
 }
 fn unchanged(e: &DockerError) -> bool {
     matches!(e, DockerError::DockerResponseServerError { status_code: 304 | 404, .. })
+}
+
+fn owner(labels: Option<HashMap<String, String>>) -> Owner {
+    let mut l = labels.unwrap_or_default();
+    match (l.remove(LABEL_APP).or_else(|| l.remove("hosty.compose")), l.remove(LABEL_DATABASE)) {
+        (_, Some(d)) => Owner::Database(d),
+        (Some(a), _) => Owner::App(a),
+        _ => Owner::None,
+    }
 }
 
 impl RealDocker {
@@ -174,7 +199,7 @@ impl Engine for RealDocker {
         self.0
             .create_volume(VolumeCreateRequest {
                 name: Some(name.into()),
-                labels: Some(HashMap::from([("hosty.volume".into(), "1".into())])),
+                labels: Some(HashMap::from([(LABEL_VOLUME.into(), "1".into())])),
                 ..Default::default()
             })
             .await?;
@@ -299,15 +324,29 @@ impl Engine for RealDocker {
         Ok(all
             .into_iter()
             .filter_map(|c| {
-                let mut l = c.labels.unwrap_or_default();
-                let owner = match (l.remove(LABEL_APP).or_else(|| l.remove("hosty.compose")), l.remove(LABEL_DATABASE)) {
-                    (_, Some(d)) => Owner::Database(d),
-                    (Some(a), _) => Owner::App(a),
-                    _ => Owner::None,
-                };
+                let owner = owner(c.labels);
                 Some(Running { id: c.id?, name: c.names.and_then(|n| n.into_iter().next()).unwrap_or_default().trim_start_matches('/').into(), owner })
             })
             .collect())
+    }
+    async fn volumes(&self) -> Result<Vec<Volume>> {
+        let all = self.0.list_volumes(None::<bollard::query_parameters::ListVolumesOptions>).await?.volumes.unwrap_or_default();
+        // Those with options can be on another computer.
+        Ok(all
+            .into_iter()
+            .filter(|v| v.driver == "local" && v.options.is_empty())
+            .map(|mut v| Volume { ours: v.labels.contains_key(LABEL_VOLUME), compose: v.labels.remove("com.docker.compose.project"), path: v.mountpoint.into(), name: v.name })
+            .collect())
+    }
+    async fn volume_size(&self, v: &Volume) -> Result<i64> {
+        let p = v.path.clone();
+        Ok(tokio::task::spawn_blocking(move || crate::disk::folder(&p)).await?)
+    }
+    async fn written(&self) -> Result<Vec<(Owner, i64)>> {
+        // Adding this up takes longer than other questions to Docker.
+        let slow = self.0.clone().with_timeout(Duration::from_secs(1800));
+        let all = slow.list_containers(Some(ListContainersOptionsBuilder::default().all(true).size(true).build())).await?;
+        Ok(all.into_iter().filter_map(|c| Some((owner(c.labels), c.size_rw?))).collect())
     }
     async fn pause(&self, id: &str) -> Result<()> {
         Ok(self.0.pause_container(id).await?)

@@ -1,9 +1,9 @@
 //! Upgrades, statistics, notifications, Cloudflare and other server-wide things.
 use super::*;
 use crate::{
-    cloudflare,
+    cloudflare, disk,
     notify::{self, Event, Message},
-    scheduler, services, stats, upgrade,
+    harden, scheduler, services, stats, upgrade,
 };
 use axum::{
     Extension,
@@ -14,7 +14,9 @@ use axum::{
 pub fn routes() -> Router<Arc<Ctx>> {
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/upgrade", get(status).post(start))
+        .route("/api/upgrade", get(status).post(start).put(channel))
+        .route("/api/kept", get(kept))
+        .route("/api/kept/{key}", delete(kept_remove))
         .route("/api/upgrade/latest", get(latest))
         .route("/api/upgrade/points", post(point))
         .route("/api/upgrade/restore/{id}", post(restore))
@@ -23,6 +25,9 @@ pub fn routes() -> Router<Arc<Ctx>> {
         .route("/api/consumers", get(consumers))
         .route("/api/services", get(service_list))
         .route("/api/services/{id}", post(service_restart))
+        .route("/api/security", get(security))
+        .route("/api/security/{step}/{action}", post(secure))
+        .route("/api/checklist", get(checklist).delete(checklist_hide))
         .route("/api/analytics", get(analytics))
         .route("/api/history", get(server_history))
         .route("/api/apps/{id}/analytics", get(app_analytics))
@@ -67,12 +72,60 @@ async fn service_restart(State(ctx): Cx, Admin(u): Admin, Extension(v): Extensio
     ok()
 }
 
+// --- Security of the server, and the first steps ---
+
+async fn security(State(ctx): Cx, _: Admin) -> Out {
+    Ok(Json(harden::status(&ctx).await?))
+}
+async fn secure(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path((step, action)): Path<(String, String)>) -> Out {
+    harden::check(&step, &action)?;
+    audit(&ctx, &u, &v, "changed server security", &format!("{step} {action}")).await?;
+    harden::apply(&step, &action).await?;
+    Ok(Json(harden::status(&ctx).await?))
+}
+/// What is worth doing after the installation, until somebody hides it.
+async fn checklist(State(ctx): Cx, _: Admin) -> Out {
+    let v = ctx
+        .db
+        .read(|c| {
+            let set = |k: &str| Ok::<_, anyhow::Error>(db::get_setting(c, k)?.unwrap_or_default());
+            let some = |q: &str| c.query_row(q, [], |r| r.get::<_, bool>(0));
+            Ok(json!({
+                "hidden": set("checklist")? == "hidden",
+                "address": !set("panel_domain")?.is_empty(),
+                "security": set("secured")? == "yes",
+                "messages": some("SELECT EXISTS(SELECT 1 FROM channels)")?,
+                "backups": some("SELECT EXISTS(SELECT 1 FROM backup_plans)")?,
+            }))
+        })
+        .await?;
+    Ok(Json(v))
+}
+async fn checklist_hide(State(ctx): Cx, _: Admin) -> Out {
+    ctx.db.set_setting("checklist", "hidden".into()).await?;
+    ok()
+}
+
 // --- Upgrades ---
 
 async fn status(State(ctx): Cx, _: Admin) -> Out {
     let mut s = upgrade::status(&ctx.cfg);
+    s["beta"] = json!(upgrade::beta(&ctx.db).await?);
     s["offer"] = json!(upgrade::offer(&ctx).await?);
     Ok(Json(s))
+}
+#[derive(Deserialize)]
+struct Beta {
+    beta: bool,
+}
+async fn channel(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(b): Json<Beta>) -> Out {
+    upgrade::set_beta(&ctx, b.beta).await?;
+    audit(&ctx, &u, &v, if b.beta { "turned on beta versions" } else { "turned off beta versions" }, "").await?;
+    // The choice counts even when nothing answers now; hosty looks again every day.
+    if let Err(e) = upgrade::look(&ctx).await {
+        tracing::info!("cannot look for a new version of hosty: {e:#}");
+    }
+    ok()
 }
 async fn latest(State(ctx): Cx, _: Admin) -> Out {
     let v = upgrade::look(&ctx).await?;
@@ -109,6 +162,15 @@ async fn clean(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>
     let freed = scheduler::clean(&ctx).await?;
     audit(&ctx, &u, &v, "cleaned up the disk", "").await?;
     Ok(Json(json!({"freed": freed})))
+}
+
+async fn kept(State(ctx): Cx, _: Admin) -> Out {
+    Ok(Json(json!(disk::kept(&ctx).await?)))
+}
+async fn kept_remove(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(key): Path<String>) -> Out {
+    disk::forget(&ctx, &key).await?;
+    audit(&ctx, &u, &v, "deleted kept data", &key).await?;
+    ok()
 }
 
 // --- Statistics ---

@@ -35,7 +35,7 @@ fn field(s: &str, min: u32, max: u32) -> Result<u64> {
 }
 
 /// (year, month, day) of a day counted from 1970-01-01.
-fn date(days: i64) -> (i64, u32, u32) {
+pub fn date(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

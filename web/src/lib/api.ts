@@ -1,5 +1,5 @@
 export type Role = 'viewer' | 'deployer' | 'admin';
-export interface User { id: string; email: string; role: Role; totp: boolean; projects: string[] | null }
+export interface User { id: string; email: string; role: Role; totp: boolean; projects: string[] | null; /** Projects they may delete. */ owns: string[] }
 export interface State { setup_needed: boolean; user: User | null; version: string | null; upgrade: string | null }
 export interface Project { id: string; name: string }
 export interface Deployment {
@@ -10,17 +10,17 @@ export interface Deployment {
 export interface AppSummary {
   id: string; project_id: string; name: string; source_kind: 'git' | 'image' | 'compose'; repo_url: string; branch: string;
   image: string; desired: 'running' | 'stopped'; deployed: boolean; host: string | null; https: boolean;
-  latest: Deployment | null; up: boolean; parent_id: string | null;
+  latest: Deployment | null; up: boolean; parent_id: string | null; volumes: number; domains: number;
 }
 export interface Overview { projects: Project[]; apps: AppSummary[]; databases: Database[] }
 export interface App {
   id: string; name: string; slug: string; project_id: string; source_kind: 'git' | 'image' | 'compose'; repo_url: string; source_id: string | null;
   branch: string; image: string; build_type: string; root_dir: string; dockerfile: string; static_dir: string;
   build_cmd: string; start_cmd: string; port: number | null; health_path: string; health_timeout: number;
-  auto_deploy: boolean; watch_paths: string; cpu_limit: number | null; mem_limit_mb: number | null;
+  auto_deploy: boolean; watch_paths: string; cpu_limit: number | null; mem_limit_mb: number | null; disk_warn_mb: number | null; disk_used: number | null;
   shield: string; strategy: string; desired: 'running' | 'stopped'; container_id: string | null;
   live_port: number | null; live_deployment: string | null;
-  compose: string; service: string; previews: boolean; parent_id: string | null; pr: number | null;
+  compose: string; service: string; previews: boolean; offline_copy: boolean; parent_id: string | null; pr: number | null;
 }
 export interface Domain { id: string; host: string; https: boolean; redirect_to: string; cert: boolean; cert_error: string; cert_until: number; dns_by_hosty: boolean }
 export interface Volume { id: string; docker_name: string; mount_path: string }
@@ -33,13 +33,19 @@ export interface Usage { cpu_usec: number | null; memory: number | null; network
 export interface Consumer { kind: 'app' | 'database' | 'container' | 'service' | 'build'; id: string; name: string; project: string; cpu_usec: number; memory: number }
 export interface Consumers { at: number; cores: number; cpu_usec: number | null; memory: [number, number] | null; items: Consumer[] }
 export interface GitSource { id: string; kind: 'github_app' | 'token'; name: string; host: string }
+/** The server itself. `trial`: SSH passwords are off, but come back at `until` unless somebody confirms. */
+export interface Security {
+  firewall: { on: boolean; other: string; closes: { port: number; kind: string; name: string }[]; ssh_ports: number[] };
+  updates: { on: boolean }; fail2ban: { on: boolean };
+  ssh: { state: 'passwords' | 'trial' | 'keys'; until: number | null; seen: boolean; ours: boolean; admins: { name: string; key: boolean }[] };
+}
 export interface Channel { id: string; kind: string; name: string; events: string[]; projects: string[] | null }
 export interface Repo { name: string; url: string; private: boolean; default_branch: string }
 export interface Dns { ok: boolean; cloudflare: boolean; found: string[]; expected: string; ssl_mode?: string | null; proxied?: boolean | null }
 
 export interface Database {
   id: string; project_id: string; name: string; slug: string; engine: string; version: string; docker_volume: string; container_id: string | null;
-  desired: 'running' | 'stopped'; state: 'creating' | 'ready' | 'failed'; error: string; mem_limit_mb: number | null; cpu_limit: number | null; public_port: number | null; created_at: number;
+  desired: 'running' | 'stopped'; state: 'creating' | 'ready' | 'failed'; error: string; mem_limit_mb: number | null; cpu_limit: number | null; disk_warn_mb: number | null; disk_used: number | null; public_port: number | null; created_at: number;
 }
 export interface Backup {
   id: string; kind: 'database' | 'volume' | 'server'; target: string; name: string; engine: string; place: string; plan: string; size: number;

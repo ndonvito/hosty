@@ -1,11 +1,13 @@
 <script lang="ts">
   import Select from '../lib/Select.svelte';
   import Cpu from '@lucide/svelte/icons/cpu';
+  import HardDrive from '@lucide/svelte/icons/hard-drive';
   import MemoryStick from '@lucide/svelte/icons/memory-stick';
   import Network from '@lucide/svelte/icons/network';
   import Play from '@lucide/svelte/icons/play';
   import RotateCw from '@lucide/svelte/icons/rotate-cw';
   import Square from '@lucide/svelte/icons/square';
+  import Trash from '@lucide/svelte/icons/trash-2';
   import { ApiError, api, get, type Database } from '../lib/api';
   import Backups from '../lib/Backups.svelte';
   import Copy from '../lib/Copy.svelte';
@@ -15,7 +17,9 @@
   import Frame from '../lib/Frame.svelte';
   import History from '../lib/History.svelte';
   import Log from '../lib/Log.svelte';
+  import Menu from '../lib/Menu.svelte';
   import Page from '../lib/Page.svelte';
+  import Remove from '../lib/Remove.svelte';
   import { attempt, can, go, poll, say, shared } from '../lib/state.svelte';
   import Stats, { type Stat } from '../lib/Stats.svelte';
   import Status from '../lib/Status.svelte';
@@ -53,11 +57,14 @@
   const limit = $derived((d?.database.mem_limit_mb ?? 0) * 1048576);
   const stats = $derived.by((): Stat[] => {
     const mem = u.now?.memory == null ? undefined : size(u.now.memory);
+    const disk = d?.database.disk_used == null ? undefined : size(d.database.disk_used);
+    const warn = (d?.database.disk_warn_mb ?? 0) * 1048576;
     const net = u.now?.network?.map((n) => size(n).join(' '));
     return [
       { label: 'CPU', icon: Cpu, value: u.cpu?.toFixed(1) ?? '–', unit: '%', part: (u.cpu ?? 0) / 100 / (d?.database.cpu_limit ?? 1), note: d?.database.cpu_limit ? `limited to ${d.database.cpu_limit} cores` : 'of one core' },
       { label: 'Memory', icon: MemoryStick, value: mem?.[0] ?? '–', unit: mem?.[1], part: limit ? (u.now?.memory ?? 0) / limit : undefined, note: limit ? `of ${size(limit).join(' ')}` : 'no limit set' },
       { label: 'Network', icon: Network, value: net?.[0].split(' ')[0] ?? '–', unit: net?.[0].split(' ')[1], note: net ? `received, ${net[1]} sent` : 'received' },
+      { label: 'Disk', icon: HardDrive, value: disk?.[0] ?? '–', unit: disk?.[1], part: warn && d?.database.disk_used != null ? d.database.disk_used / warn : undefined, note: !disk ? 'not measured yet' : warn ? `message at ${size(warn).join(' ')}` : 'measured every hour' },
     ];
   });
 
@@ -77,16 +84,15 @@
   let name = $state('');
   let mem = $state<number | null>(null);
   let cores = $state<number | null>(null);
+  let warn = $state<number | null>(null);
   let open = $state<number | null>(null);
   let filled = '';
   $effect(() => {
     if (!d || filled === tab) return;
     filled = tab;
-    ({ name, mem_limit_mb: mem, cpu_limit: cores, public_port: open } = d.database);
+    ({ name, mem_limit_mb: mem, cpu_limit: cores, disk_warn_mb: warn, public_port: open } = d.database);
   });
-  let remove = $state<Dialog>();
-  let data = $state(false);
-  let confirm = $state('');
+  let remove = $state<Remove>();
 </script>
 
 {#if gone}
@@ -97,17 +103,18 @@
   <Page {title} {sub} crumbs={[{ name: d.project, href: `/projects/${x.project_id}` }, ...(titles[tab] ? [{ name: x.name, href: `/databases/${id}` }] : [])]}>
     {#snippet bar()}
       <Status {...databaseHealth(x, d!.up)} />
-      {#if can.deploy && x.state !== 'creating'}
-        <div class="flex gap-2 sm:ml-auto">
+      <div class="flex gap-2 sm:ml-auto">
+        {#if can.deploy && x.state !== 'creating'}
           <button class="btn" onclick={() => act('restart', 'Restarting')}><RotateCw /> Restart</button>
           {#if x.desired === 'running'}<button class="btn" onclick={() => act('stop', 'Stopped')}><Square /> Stop</button>
           {:else}<button class="btn btn-main" onclick={() => act('start', 'Started')}><Play /> Start</button>{/if}
-        </div>
-      {/if}
+        {/if}
+        {#if can.remove(x.project_id)}<Menu label="More actions" items={[{ text: 'Delete', icon: Trash, bad: true, run: () => remove?.open() }]} />{/if}
+      </div>
     {/snippet}
     {#if x.error}<p class="note wrap-anywhere text-bad">{x.error}</p>{/if}
     {#if tab === 'backups'}<Backups main kind="database" target={id} />
-    {:else if tab === 'monitoring'}<Stats {stats} /><History path="/databases/{id}/history" memory={limit || undefined} />
+    {:else if tab === 'monitoring'}<Stats {stats} /><History path="/databases/{id}/history" disk memory={limit || undefined} />
     {:else if tab === 'logs'}
       <Frame title="Output" main flush={!!x.container_id}>{#if x.container_id}{#key x.container_id}<Log path="/databases/{id}/logs" live />{/key}{:else}<p class="text-dim">Logs appear here when the database has started.</p>{/if}</Frame>
     {:else if tab === 'terminal'}
@@ -116,13 +123,14 @@
     {:else if tab === 'settings'}
       {#snippet submit()}<button class="btn btn-main" form="db-settings">Save</button>{/snippet}
       <form class="flex flex-col gap-6" id="db-settings" onsubmit={(e) => { e.preventDefault(); attempt(async () => {
-        await api('PATCH', `/databases/${id}`, { name, mem_limit_mb: mem || null, cpu_limit: cores || null, ...(can.admin ? { public_port: open || null } : {}) }); await load();
+        await api('PATCH', `/databases/${id}`, { name, mem_limit_mb: mem || null, cpu_limit: cores || null, disk_warn_mb: warn || null, ...(can.admin ? { public_port: open || null } : {}) }); await load();
       }, 'Saved'); }}>
         <Frame title="General" main save={can.admin ? undefined : submit}>
           <div class="grid gap-5 sm:grid-cols-2">
             <div class="field"><label for="dn">Name</label><input class="input" id="dn" required maxlength="60" bind:value={name} /></div>
             <div class="field"><label for="dm">Memory limit (MB)</label><input class="input" id="dm" type="number" min="64" placeholder="None" bind:value={mem} /><p class="hint">Changing a limit restarts the database.</p></div>
             <div class="field"><label for="dc">CPU limit (cores)</label><input class="input" id="dc" type="number" min="0.05" step="0.05" placeholder="None" bind:value={cores} /></div>
+            <div class="field"><label for="dw">Tell me when the disk use is above (MB)</label><input class="input" id="dw" type="number" min="1" placeholder="Never" bind:value={warn} /><p class="hint">Sends one message to your channels. The database is not stopped.</p></div>
           </div>
         </Frame>
         {#if can.admin}
@@ -132,9 +140,9 @@
           </Frame>
         {/if}
       </form>
-      {#if can.admin}
+      {#if can.remove(x.project_id)}
         <Frame title="Delete database" sub="Apps that use it stop working.">
-          {#snippet actions()}<button class="btn btn-bad" onclick={() => { data = false; confirm = ''; remove?.open(); }}>Delete database</button>{/snippet}
+          {#snippet actions()}<button class="btn btn-bad" onclick={() => remove?.open()}>Delete database</button>{/snippet}
         </Frame>
       {/if}
     {:else}
@@ -170,8 +178,5 @@
     <div class="field"><label for="la">App</label><Select id="la" options={d.apps.map((a) => ({ value: a.id, label: a.name }))} bind:value={app} /></div>
     <div class="field"><label for="lv">Variable</label><input class="input font-mono" id="lv" required autocapitalize="none" spellcheck="false" autocomplete="off" bind:value={variable} /><p class="hint">The name under which the app looks for the address.</p></div>
   </Dialog>
-  <Dialog bind:this={remove} bad title="Delete {d.database.name}?" action="Delete database" onsubmit={async () => { await api('DELETE', `/databases/${id}?delete_data=${data}`); go('/'); }}>
-    <label class="flex items-start gap-2.5"><input class="mt-1" type="checkbox" bind:checked={data} /><span>Also delete its data<span class="hint block">This cannot be undone. Otherwise the data stays in the Docker volume {d.database.docker_volume}. Backups stay either way.</span></span></label>
-    <div class="field"><label for="dc">Type <span class="font-mono">{d.database.slug}</span> to confirm</label><input class="input font-mono" id="dc" required pattern={d.database.slug} autocomplete="off" autocapitalize="none" bind:value={confirm} /></div>
-  </Dialog>
+  <Remove bind:this={remove} kind="database" {id} name={d.database.name} data ondone={() => go(`/projects/${d?.database.project_id}`)} />
 {/if}

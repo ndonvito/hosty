@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { api, type Detail, type Volume } from '../lib/api';
   import Backups from '../lib/Backups.svelte';
   import Dialog from '../lib/Dialog.svelte';
+  import { size } from '../lib/format';
   import Frame from '../lib/Frame.svelte';
   import { attempt, can } from '../lib/state.svelte';
 
@@ -11,6 +13,8 @@
   let path = $state('');
   let chosen = $state<Volume>();
   let changed = $state(false);
+  // Filled once: the page refreshes in the background.
+  let warn = $state(untrack(() => d.app.disk_warn_mb));
 </script>
 
 {#if changed && d.app.live_deployment}
@@ -19,6 +23,17 @@
     <button class="btn btn-main" onclick={() => attempt(async () => { await apply(); changed = false; })}>Restart now</button>
   </div>
 {/if}
+<Frame title="Disk use" sub="Volumes and files that the app writes, measured every hour. Images are not counted.">
+  <p class="text-2xl font-semibold tracking-[-0.02em] tabular-nums">{d.app.disk_used == null ? '–' : size(d.app.disk_used).join(' ')}</p>
+  {#if d.app.disk_used == null}<p class="mt-1 text-xs text-dim">Not measured yet. The first value comes within the hour.</p>{/if}
+  {#if can.deploy}
+    <form class="mt-4 flex flex-wrap items-end gap-3" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PATCH', `/apps/${d.app.id}`, { disk_warn_mb: warn || null }); await load(); }, 'Saved'); }}>
+      <div class="field"><label for="dw">Send a message above (MB)</label><input class="input w-44" id="dw" type="number" min="1" placeholder="Never" aria-describedby="dw-hint" bind:value={warn} /></div>
+      <button class="btn">Save</button>
+      <p id="dw-hint" class="hint basis-full">Your channels under Notifications then get one message. The app is not stopped.</p>
+    </form>
+  {/if}
+</Frame>
 <Frame title="Volumes" main flush>
   {#snippet actions()}{#if can.deploy}<button class="btn" onclick={() => { path = ''; add.open(); }}>Add volume</button>{/if}{/snippet}
 {#if d.volumes.length}

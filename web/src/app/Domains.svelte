@@ -115,6 +115,14 @@
   {:else}<li class="px-4 py-3.5 text-dim">No domains. Add one to make the app reachable.</li>{/each}
 </ul>
 </Frame>
+{#if !d.app.parent_id}
+  <Frame title="While the app is offline" main>
+    <label class="flex items-start justify-between gap-4">
+      <span>Show a saved copy<span class="hint block max-w-prose">hosty saves pages that everybody can see, never what somebody sees after logging in. If the app is stopped or does not answer, visitors get the last copy with a note. Without a copy they read that the site is offline.</span></span>
+      <input class="switch" type="checkbox" role="switch" disabled={!can.deploy} checked={d.app.offline_copy} onchange={(e) => { const on = e.currentTarget.checked; act(() => api('PATCH', `/apps/${d.app.id}`, { offline_copy: on }), on ? 'Copies are saved from now on' : 'Turned off, and all copies deleted'); }} />
+    </label>
+  </Frame>
+{/if}
 
 {#snippet cloudflare()}
   {#if zones.length}

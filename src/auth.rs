@@ -41,10 +41,16 @@ pub struct User {
     pub totp: bool,
     /// The only projects this person may see. None means all.
     pub projects: Option<Vec<String>>,
+    /// Projects this person may delete. Admins may delete all.
+    pub owns: Vec<String>,
 }
 impl User {
     pub fn may_see(&self, project: &str) -> bool {
         self.projects.as_ref().is_none_or(|p| p.iter().any(|x| x == project))
+    }
+    /// Whether they may delete this project, or an app or database in it.
+    pub fn may_delete(&self, project: &str) -> bool {
+        self.role == Role::Admin || self.role == Role::Deployer && self.may_see(project) && self.owns.iter().any(|x| x == project)
     }
 }
 
@@ -77,7 +83,8 @@ pub fn create_session(c: &Connection, user: &str) -> Result<String> {
 pub fn session_user(c: &Connection, token: &str) -> Result<Option<User>> {
     Ok(c.query_row(
         "SELECT u.id,u.email,u.role,u.totp_secret IS NOT NULL,CASE WHEN u.role<>'admin' AND u.all_projects=0
-         THEN (SELECT json_group_array(project_id) FROM user_projects WHERE user_id=u.id) END FROM sessions s JOIN users u ON u.id=s.user_id
+         THEN (SELECT json_group_array(project_id) FROM user_projects WHERE user_id=u.id) END,
+         (SELECT json_group_array(project_id) FROM project_owners WHERE user_id=u.id) FROM sessions s JOIN users u ON u.id=s.user_id
          WHERE s.token_hash=? AND s.expires_at>?",
         params![crypto::sha256_hex(token), now()],
         |r| {
@@ -88,6 +95,7 @@ pub fn session_user(c: &Connection, token: &str) -> Result<Option<User>> {
                 totp: r.get(3)?,
                 // Anything unreadable means no project, never all of them.
                 projects: r.get::<_, Option<String>>(4)?.map(|p| serde_json::from_str(&p).unwrap_or_default()),
+                owns: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
             })
         },
     )

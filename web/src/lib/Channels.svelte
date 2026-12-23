@@ -1,14 +1,15 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import MultiSelect from './MultiSelect.svelte';
   import Select from './Select.svelte';
   import { api, get, type Channel, type Overview, type Project } from './api';
   import Dialog from './Dialog.svelte';
   import { count } from './format';
   import Frame from './Frame.svelte';
-  import { attempt } from './state.svelte';
+  import { attempt, shared } from './state.svelte';
 
   /** Who hears about what. With `project`, only the channels that hear about it. */
-  let { project = '' }: { project?: string } = $props();
+  let { project = '', add = '' }: { project?: string; /** A kind of channel to add right away. */ add?: string } = $props();
   let channels = $state<Channel[]>();
   let projects = $state<Project[]>([]);
   const load = () => attempt(async () => { [channels, { projects }] = await Promise.all([get<Channel[]>('/channels'), get<Overview>('/overview')]); });
@@ -26,10 +27,27 @@
     ['cron', 'A cron job fails, or works again'],
     ['backup', 'A backup failed'],
     ['backup_done', 'A backup was made'],
+    ['disk', 'An app or database uses more disk space than you allowed'],
     ['server', 'The server needs attention: disk, memory, failed upgrades', true],
     ['news', 'The server restarted, hosty was upgraded, or a new version is out', true],
   ];
-  const usual = ['deployed', 'deploy_failed', 'down', 'certificate', 'backup', 'server', 'news'];
+  const usual = ['deployed', 'deploy_failed', 'down', 'certificate', 'backup', 'disk', 'server', 'news'];
+  /** Mail services with their server. `user`: the name is the same for everybody. */
+  const mail: { name: string; smtp: string; user?: string; hint: string }[] = [
+    { name: 'Other', smtp: '', hint: 'Your mail provider lists its server under SMTP or outgoing mail.' },
+    { name: 'Gmail', smtp: 'smtp.gmail.com:465', hint: 'Needs an app password, not your usual one. You make it in your Google account under Security, with two-step verification on.' },
+    { name: 'iCloud', smtp: 'smtp.mail.me.com:587', hint: 'Needs an app-specific password from account.apple.com.' },
+    { name: 'Fastmail', smtp: 'smtp.fastmail.com:465', hint: 'Needs an app password from the Fastmail settings.' },
+    { name: 'Brevo', smtp: 'smtp-relay.brevo.com:587', hint: 'Use the login and the SMTP key that Brevo shows under SMTP. It has to know the sender address.' },
+    { name: 'Resend', smtp: 'smtp.resend.com:465', user: 'resend', hint: 'The password is an API key. The sender has to use a domain that you added at Resend.' },
+  ];
+  let service = $state('0');
+  function pick(i: string) {
+    service = i;
+    const m = mail[Number(i)];
+    form.smtp = m.smtp;
+    form.username = m.user ?? '';
+  }
   const empty = { kind: 'discord', name: '', url: '', secret: '', to: '', from: '', smtp: '', username: '' };
   let form = $state({ ...empty });
   let on = $state<string[]>([]);
@@ -46,8 +64,16 @@
     on = [...(c?.events ?? usual)];
     limited = c ? !!c.projects : !!project;
     only = c ? [...(c.projects ?? [])] : project ? [project] : [];
+    service = '0';
     edit.open();
   }
+  $effect(() => {
+    if (!kinds[add]) return;
+    untrack(() => {
+      open();
+      form = { ...form, kind: add, name: kinds[add], to: add === 'email' ? (shared.user?.email ?? '') : '' };
+    });
+  });
   async function save() {
     const scope = { events: on.filter((e) => offered.some((o) => o[0] === e)), projects: limited ? only : null };
     if (limited && !only.length) throw new Error('Choose at least one project.');
@@ -82,12 +108,13 @@
     <div class="field"><label for="cs">Bot token</label><input class="input font-mono" id="cs" type="password" required autocomplete="off" bind:value={form.secret} /><p class="hint">BotFather gives you one when you create a bot.</p></div>
     <div class="field"><label for="ct">Chat id</label><input class="input font-mono" id="ct" required autocomplete="off" bind:value={form.to} /></div>
   {:else if form.kind === 'email'}
+    <div class="field"><label for="cv">Mail service</label><Select id="cv" options={mail.map((m, i) => ({ value: String(i), label: m.name }))} bind:value={() => service, pick} /><p class="hint">{mail[Number(service)].hint}</p></div>
     <div class="field"><label for="cm">Mail server</label><input class="input" id="cm" required placeholder="smtp.example.com:587" autocapitalize="none" spellcheck="false" bind:value={form.smtp} /></div>
     <div class="grid gap-4 sm:grid-cols-2">
       <div class="field"><label for="cu">Username</label><input class="input" id="cu" autocomplete="off" autocapitalize="none" bind:value={form.username} /></div>
       <div class="field"><label for="cp">Password</label><input class="input" id="cp" type="password" autocomplete="off" bind:value={form.secret} /></div>
     </div>
-    <div class="field"><label for="cf">From</label><input class="input" id="cf" type="email" required bind:value={form.from} /></div>
+    <div class="field"><label for="cf">From</label><input class="input" id="cf" type="email" required onfocus={() => { if (!form.from && form.username.includes('@')) form.from = form.username; }} bind:value={form.from} /></div>
     <div class="field"><label for="co">To</label><input class="input" id="co" type="email" required bind:value={form.to} /></div>
   {:else}
     <div class="field"><label for="cw">Webhook address</label><input class="input" id="cw" type="url" required autocomplete="off" spellcheck="false" placeholder={form.kind === 'discord' ? 'https://discord.com/api/webhooks/...' : ''} bind:value={form.url} />

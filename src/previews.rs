@@ -56,8 +56,8 @@ async fn create(ctx: &Ctx, app: &App, pr: &Pull) -> Result<Option<String>> {
                 return Ok(false);
             }
             c.execute(
-                "INSERT INTO apps(id,project_id,name,slug,source_kind,branch,auto_deploy,parent_id,pr,webhook_secret,created_at)
-                 SELECT ?1,project_id,?2,?3,'git',?4,0,id,?5,?6,?7 FROM apps WHERE id=?8",
+                "INSERT INTO apps(id,project_id,name,slug,source_kind,branch,auto_deploy,offline_copy,parent_id,pr,webhook_secret,created_at)
+                 SELECT ?1,project_id,?2,?3,'git',?4,0,0,id,?5,?6,?7 FROM apps WHERE id=?8",
                 params![i, name, slug, branch, number, crypto::token(), now(), parent],
             )?;
             c.execute("INSERT INTO domains(id,app_id,host,https,created_at) VALUES (?,?,?,0,?)", params![crypto::id(), i, host, now()])?;

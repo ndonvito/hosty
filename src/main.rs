@@ -5,14 +5,17 @@ mod build;
 mod certs;
 mod cloudflare;
 mod compose;
+mod copies;
 mod config;
 mod cron;
 mod crypto;
 mod databases;
 mod db;
 mod deploy;
+mod disk;
 mod docker;
 mod git;
+mod harden;
 mod monitor;
 mod net;
 mod notify;
@@ -55,6 +58,7 @@ pub struct Ctx {
     pub certs: Arc<certs::CertStore>,
     pub shield: Arc<shield::Shield>,
     pub stats: stats::Stats,
+    pub copies: copies::Copies,
     pub logins: auth::LoginGuard,
     /// Password hashing needs 19 MB each time, so only a few run at once.
     pub hashing: tokio::sync::Semaphore,
@@ -100,6 +104,7 @@ impl Ctx {
             web,
             certs,
             stats: Default::default(),
+            copies: copies::Copies::new(&cfg.data_dir),
             shield: Arc::new(shield::Shield::new()),
             logins: Default::default(),
             hashing: tokio::sync::Semaphore::new(2),

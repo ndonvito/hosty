@@ -30,7 +30,7 @@
       { label: 'Last deploy', icon: Rocket, value: x ? took(x) || '–' : '–', note: x ? ago(x.created_at) : 'never' },
     ];
   });
-  // Ready-made apps say how to sign in the first time.
+  // Templates say how to sign in the first time.
   let note = $state('');
   $effect(() => {
     const image = d.app.source_kind === 'image' && d.app.image;

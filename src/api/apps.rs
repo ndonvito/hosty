@@ -4,6 +4,7 @@ use crate::{
     certs, cloudflare, compose,
     databases::Database,
     deploy::{self, App},
+    disk,
     git, net, previews,
 };
 use axum::{
@@ -83,7 +84,7 @@ async fn overview(State(ctx): Cx, Viewer(u): Viewer) -> Out {
                      (SELECT host FROM domains WHERE app_id=a.id AND redirect_to=''
                       ORDER BY host IN (SELECT host FROM certs WHERE cert_pem<>'') DESC,https,created_at LIMIT 1),
                      (SELECT {DEPLOYMENT} FROM deployments d WHERE d.app_id=a.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
-                     ,a.parent_id FROM apps a ORDER BY a.created_at"
+                     ,a.parent_id,(SELECT count(*) FROM volumes WHERE app_id=a.id),(SELECT count(*) FROM domains WHERE app_id=a.id) FROM apps a ORDER BY a.created_at"
                 ),
                 [],
                 |r| {
@@ -92,6 +93,7 @@ async fn overview(State(ctx): Cx, Viewer(u): Viewer) -> Out {
                         "source_kind": r.get::<_, String>(3)?, "repo_url": r.get::<_, String>(4)?, "branch": r.get::<_, String>(5)?,
                         "image": r.get::<_, String>(6)?, "desired": r.get::<_, String>(7)?, "deployed": r.get::<_, bool>(8)?,
                         "host": r.get::<_, Option<String>>(9)?, "latest": parsed(r.get(10)?), "parent_id": r.get::<_, Option<String>>(11)?,
+                        "volumes": r.get::<_, i64>(12)?, "domains": r.get::<_, i64>(13)?,
                     }))
                 },
             )
@@ -149,6 +151,9 @@ struct Create {
     compose: String,
     #[serde(default)]
     build_type: String,
+    auto_deploy: Option<bool>,
+    #[serde(default)]
+    watch_paths: String,
 }
 fn check_compose(text: &str) -> Result<()> {
     ensure!(text.contains("services:"), "paste a Compose file; it contains a line \"services:\"");
@@ -193,23 +198,25 @@ async fn create(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     for k in b.env.keys() {
         check_env_name(k)?;
     }
+    if b.watch_paths.len() > 4000 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "one of the values is too long".into()));
+    }
     let id = crypto::id();
     let env: Vec<_> = b.env.iter().map(|(k, v)| (k.clone(), ctx.crypto.encrypt(&format!("env:{id}:{k}"), v))).collect();
     let (i, n, base, cfg) = (id.clone(), name.clone(), slugify(&name), ctx.cfg.clone());
     ctx.db
         .write(move |c| {
-            let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)", [&b.project_id], |r| r.get(0))?;
-            ensure!(exists, "that project no longer exists");
+            let project = settings::project_for(c, &b.project_id)?;
             let mut slug = base.clone();
             while c.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE slug=?1) OR EXISTS(SELECT 1 FROM databases WHERE slug=?1)", [&slug], |r| r.get::<_, bool>(0))? {
                 slug = format!("{base}-{}", &crypto::id()[..4]);
             }
             c.execute(
-                "INSERT INTO apps(id,project_id,name,slug,source_kind,repo_url,source_id,branch,image,root_dir,build_type,compose,webhook_secret,created_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO apps(id,project_id,name,slug,source_kind,repo_url,source_id,branch,image,root_dir,build_type,compose,auto_deploy,watch_paths,webhook_secret,created_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![
-                    i, b.project_id, n, slug, if git_app { "git" } else if pasted { "compose" } else { "image" }, repo, b.source_id, branch, b.image.trim(),
-                    b.root_dir.trim(), build, b.compose, crypto::token(), now()
+                    i, project, n, slug, if git_app { "git" } else if pasted { "compose" } else { "image" }, repo, b.source_id, branch, b.image.trim(),
+                    b.root_dir.trim(), build, b.compose, b.auto_deploy.unwrap_or(true), b.watch_paths, crypto::token(), now()
                 ],
             )?;
             for (k, v) in env {
@@ -284,9 +291,15 @@ fn check_app(a: &App) -> Result<()> {
     ensure!(a.port != Some(0), "enter a port between 1 and 65535");
     ensure!(a.cpu_limit.is_none_or(|c| (0.05..=256.).contains(&c)), "enter a CPU limit of at least 0.05");
     ensure!(a.mem_limit_mb.is_none_or(|m| (16..=4_000_000).contains(&m)), "enter a memory limit of at least 16 MB");
+    check_disk(a.disk_warn_mb)?;
     ensure!(!a.dockerfile.is_empty(), "enter the Dockerfile's name");
     let long = [&a.root_dir, &a.dockerfile, &a.static_dir, &a.build_cmd, &a.start_cmd, &a.watch_paths].iter().any(|s| s.len() > 4000);
     ensure!(!long, "one of the values is too long");
+    Ok(())
+}
+
+pub fn check_disk(mb: Option<i64>) -> Result<()> {
+    ensure!(mb.is_none_or(|m| (1..=1_000_000_000).contains(&m)), "enter how many MB of disk space are worth a message");
     Ok(())
 }
 
@@ -334,6 +347,12 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     if let Some(x) = b.get("mem_limit_mb") {
         a.mem_limit_mb = x.as_i64();
     }
+    if let Some(x) = b["offline_copy"].as_bool() {
+        a.offline_copy = x;
+    }
+    if let Some(x) = b.get("disk_warn_mb") {
+        a.disk_warn_mb = x.as_i64();
+    }
     if let Some(x) = b["health_timeout"].as_u64() {
         a.health_timeout = x;
     }
@@ -352,18 +371,18 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     if u.projects.is_some() && (a.repo_url != before.repo_url || a.source_id != before.source_id) {
         return Err(ApiError(StatusCode::FORBIDDEN, "only people with access to the whole server can change the repository".into()));
     }
-    let (name, previews_on) = (a.name.clone(), a.previews);
+    let (name, previews_on, copies) = (a.name.clone(), a.previews, a.offline_copy);
     ctx.db
         .write(move |c| {
             // Another repository: its number is not known yet.
             c.execute("UPDATE apps SET repo_id=NULL WHERE id=? AND (repo_url<>? OR source_id IS NOT ?)", params![a.id, a.repo_url, a.source_id])?;
             c.execute(
                 "UPDATE apps SET name=?,repo_url=?,source_id=?,branch=?,image=?,build_type=?,root_dir=?,dockerfile=?,static_dir=?,build_cmd=?,
-                 start_cmd=?,port=?,health_path=?,health_timeout=?,auto_deploy=?,watch_paths=?,cpu_limit=?,mem_limit_mb=?,shield=?,strategy=?,compose=?,service=?,previews=? WHERE id=?",
+                 start_cmd=?,port=?,health_path=?,health_timeout=?,auto_deploy=?,watch_paths=?,cpu_limit=?,mem_limit_mb=?,shield=?,strategy=?,compose=?,service=?,previews=?,offline_copy=?,disk_warned=disk_warned AND disk_warn_mb IS ?,disk_warn_mb=? WHERE id=?",
                 params![
                     a.name, a.repo_url, a.source_id, a.branch, a.image, a.build_type, a.root_dir, a.dockerfile, a.static_dir, a.build_cmd,
                     a.start_cmd, a.port, a.health_path, a.health_timeout, a.auto_deploy, a.watch_paths, a.cpu_limit, a.mem_limit_mb, a.shield, a.strategy,
-                    a.compose, a.service, a.previews, a.id
+                    a.compose, a.service, a.previews, a.offline_copy, a.disk_warn_mb, a.disk_warn_mb, a.id
                 ],
             )?;
             Ok(())
@@ -374,6 +393,9 @@ async fn update(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
     }
     // Protection takes effect at once; the rest with the next deployment.
     deploy::refresh_routes(&ctx).await?;
+    if before.offline_copy && !copies {
+        ctx.copies.forget(&before.id).await;
+    }
     audit(&ctx, &u, &v, "changed app", &name).await?;
     ok()
 }
@@ -383,8 +405,9 @@ struct Remove {
     #[serde(default)]
     delete_data: bool,
 }
-async fn remove(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Path(id): Path<String>, Query(q): Query<Remove>) -> Out {
+async fn remove(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<Visitor>, Path(id): Path<String>, Query(q): Query<Remove>) -> Out {
     let app = load(&ctx, &u, &id).await?;
+    owner(&u, &app.project_id)?;
     deploy::delete(&ctx, &app, q.delete_data).await?;
     audit(&ctx, &u, &v, if q.delete_data { "deleted app and its data" } else { "deleted app" }, &app.name).await?;
     ok()
@@ -501,8 +524,13 @@ async fn volume_remove(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<
             .await
             .context("the volume is still in use. Detach it without deleting, apply the change, then delete the app's data")?;
     }
+    let (kept, label) = ((!q.delete_data).then(|| name.clone()), app.name.clone());
     ctx.db
         .write(move |c| {
+            if let Some(k) = kept {
+                let path: String = c.query_row("SELECT mount_path FROM volumes WHERE id=?", [&vid], |r| r.get(0))?;
+                disk::keep(c, &k, &format!("{label}, {path}"))?;
+            }
             c.execute("DELETE FROM volumes WHERE id=? AND app_id=?", [vid, id])?;
             Ok(())
         })

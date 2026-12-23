@@ -3,7 +3,7 @@
 use crate::{
     Ctx, backups, cron,
     db::{self, now},
-    git, monitor,
+    disk, git, harden, monitor,
     notify::{self, About, Event, Level},
     stats, upgrade,
 };
@@ -11,7 +11,10 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -31,6 +34,9 @@ struct Memory {
     disk_full: bool,
     /// How many minutes in a row there has been too little memory.
     memory_full: u32,
+    /// When the disk use of apps was last measured, and whether that still goes on.
+    measured: Option<i64>,
+    measuring: Arc<AtomicBool>,
 }
 
 pub async fn run(ctx: Arc<Ctx>) {
@@ -63,8 +69,22 @@ pub async fn run(ctx: Arc<Ctx>) {
             }
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                // Development machines have none of this.
+                if let Err(e) = harden::status(&ctx).await {
+                    tracing::info!("cannot look at the security of this server: {e:#}");
+                }
                 look(&ctx).await;
                 git::follow_all(&ctx).await;
+            });
+        }
+        if m.measured.is_none_or(|t| at - t >= 3600) && !m.measuring.swap(true, Relaxed) {
+            m.measured = Some(at);
+            let (ctx, busy) = (ctx.clone(), m.measuring.clone());
+            tokio::spawn(async move {
+                if let Err(e) = disk::measure(&ctx).await {
+                    tracing::warn!("cannot measure the disk use of apps: {e:#}");
+                }
+                busy.store(false, Relaxed);
             });
         }
         if at.div_euclid(86400) != last.div_euclid(86400)
@@ -109,7 +129,7 @@ async fn sample(ctx: &Ctx, m: &mut Memory, at: i64) -> Result<()> {
     }
     ctx.db
         .write(move |c| {
-            let mut s = c.prepare_cached("INSERT OR REPLACE INTO metrics VALUES (?,?,?,?,?)")?;
+            let mut s = c.prepare_cached("INSERT OR REPLACE INTO metrics VALUES (?1,?2,?3,?4,coalesce((SELECT disk_used FROM apps WHERE id=?1),(SELECT disk_used FROM databases WHERE id=?1),?5))")?;
             for (id, cpu, memory, disk) in rows {
                 s.execute(params![id, at - at.rem_euclid(60), cpu, memory, disk])?;
             }
@@ -313,6 +333,9 @@ async fn tidy(ctx: &Arc<Ctx>) -> Result<()> {
             c.execute("DELETE FROM metrics WHERE at<?", [now() - KEEP_METRICS])?;
             c.execute("DELETE FROM sessions WHERE expires_at<?", [now()])?;
             c.execute("DELETE FROM invites WHERE expires_at<?", [now()])?;
+            c.execute("DELETE FROM gone_hosts WHERE at<?", [now() - 365 * 86400])?;
+            // Certificates of deleted apps stay until they expire.
+            c.execute("DELETE FROM certs WHERE not_after<? AND host NOT IN (SELECT host FROM domains) AND host NOT IN (SELECT value FROM settings WHERE key='panel_domain')", [now()])?;
             stats::trim(c)?;
             // The last 100 deployments of an app are plenty.
             let old = db::rows(
@@ -331,6 +354,7 @@ async fn tidy(ctx: &Arc<Ctx>) -> Result<()> {
     for id in logs {
         _ = tokio::fs::remove_file(ctx.cfg.log_path(&id)).await;
     }
+    ctx.copies.tidy(ctx).await?;
     ctx.db.optimize().await?;
     let freed = clean(ctx).await?;
     if freed > 0 {

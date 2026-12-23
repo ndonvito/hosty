@@ -96,7 +96,8 @@ async fn owner(ctx: &Ctx, headers: &HeaderMap) -> Result<User, ApiError> {
         .read(move |c| {
             Ok(c.query_row(
                 "SELECT u.id,u.email,u.role,u.totp_secret IS NOT NULL,CASE WHEN u.role<>'admin' AND u.all_projects=0
-                 THEN (SELECT json_group_array(project_id) FROM user_projects WHERE user_id=u.id) END,t.read_only,t.name,t.id,t.last_used
+                 THEN (SELECT json_group_array(project_id) FROM user_projects WHERE user_id=u.id) END,t.read_only,t.name,t.id,t.last_used,
+                 (SELECT json_group_array(project_id) FROM project_owners WHERE user_id=u.id)
                  FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?",
                 [hash],
                 |r| {
@@ -109,6 +110,7 @@ async fn owner(ctx: &Ctx, headers: &HeaderMap) -> Result<User, ApiError> {
                         totp: r.get(3)?,
                         // Anything unreadable means no project, never all of them.
                         projects: r.get::<_, Option<String>>(4)?.map(|p| serde_json::from_str(&p).unwrap_or_default()),
+                        owns: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
                     };
                     Ok((user, r.get::<_, String>(7)?, r.get::<_, i64>(8)?))
                 },
@@ -192,7 +194,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "database_usage", role: V, method: "GET", path: "/api/databases/{id}/usage", about: "CPU, memory and network of a database now.", args: &[DB] },
     Tool { name: "database_history", role: V, method: "GET", path: "/api/databases/{id}/history", about: "CPU and memory of a database over time.", args: &[DB, may("hours", Kind::Number, "1 to 168.")] },
     Tool { name: "database_engines", role: V, method: "GET", path: "/api/engines", about: "Database types and versions that can be created.", args: &[] },
-    Tool { name: "templates", role: V, method: "GET", path: "/api/templates", about: "Ready-made apps that can be installed.", args: &[] },
+    Tool { name: "templates", role: V, method: "GET", path: "/api/templates", about: "Apps that are ready to be installed.", args: &[] },
     Tool { name: "backups", role: V, method: "GET", path: "/api/backups", about: "Backups and schedules of a database or a volume.", args: &[may("kind", Kind::One(&["database", "volume", "server"]), "What was backed up."), may("target", Kind::Text, "The database's id or the volume's docker_name.")] },
     Tool { name: "server_metrics", role: V, method: "GET", path: "/api/metrics", about: "CPU, memory, disk and uptime of the server.", args: &[] },
     Tool { name: "server_usage", role: V, method: "GET", path: "/api/consumers", about: "What uses CPU and memory on the server right now.", args: &[] },
@@ -216,8 +218,8 @@ const TOOLS: &[Tool] = &[
         may("build_type", Kind::One(&["auto", "dockerfile", "railpack", "static"]), ""), may("root_dir", Kind::Text, ""), may("dockerfile", Kind::Text, ""),
         may("static_dir", Kind::Text, ""), may("build_cmd", Kind::Text, ""), may("start_cmd", Kind::Text, ""), may("port", Kind::Number, ""),
         may("health_path", Kind::Text, "Starts with /."), may("health_timeout", Kind::Number, "Seconds, 5 to 900."), may("auto_deploy", Kind::Flag, ""),
-        may("cpu_limit", Kind::Number, "Cores."), may("mem_limit_mb", Kind::Number, ""), may("shield", Kind::One(&["off", "standard", "strict"]), ""),
-        may("strategy", Kind::One(&["auto", "rolling", "recreate"]), "")] },
+        may("cpu_limit", Kind::Number, "Cores."), may("mem_limit_mb", Kind::Number, ""), may("disk_warn_mb", Kind::Number, "Send a message at this much disk use."), may("shield", Kind::One(&["off", "standard", "strict"]), ""),
+        may("strategy", Kind::One(&["auto", "rolling", "recreate"]), ""), may("offline_copy", Kind::Flag, "Show visitors a saved copy of public pages while the app does not answer.")] },
     Tool { name: "variable_names", role: D, method: "GET", path: "/api/apps/{id}/env", about: "Names of an app's environment variables. Values are not shown.", args: &[APP] },
     Tool { name: "change_variables", role: D, method: "PUT", path: "/api/apps/{id}/env", about: "Sets or removes environment variables; others stay. Restart with app_action apply.", args: &[APP, may("set", Kind::Map, "Names and new values."), may("remove", Kind::List, "Names to remove.")] },
     Tool { name: "add_domain", role: D, method: "POST", path: "/api/apps/{id}/domains", about: "Adds a domain to an app.", args: &[APP, need("host", "Such as www.example.com."), may("redirect_to", Kind::Text, "Send visitors to this domain of the app."), may("create_dns", Kind::Flag, "Create the record at Cloudflare."), may("proxied", Kind::Flag, "Use Cloudflare's proxy.")] },
@@ -229,7 +231,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "run_cron", role: D, method: "POST", path: "/api/apps/{id}/crons/{cid}", about: "Runs a cron job now.", args: &[APP, need("cid", "The job's id.")] },
     Tool { name: "remove_cron", role: D, method: "DELETE", path: "/api/apps/{id}/crons/{cid}", about: "Removes a cron job.", args: &[APP, need("cid", "The job's id.")] },
     Tool { name: "connect_database", role: D, method: "POST", path: "/api/apps/{id}/link", about: "Puts a database's address into an app's variables.", args: &[APP, need("database", "The database's id."), need("name", "Variable name, such as DATABASE_URL.")] },
-    Tool { name: "install_template", role: D, method: "POST", path: "/api/templates/{id}", about: "Installs a ready-made app.", args: &[need("id", "From templates."), need("project_id", "From overview."), need("name", "A name for the app.")] },
+    Tool { name: "install_template", role: D, method: "POST", path: "/api/templates/{id}", about: "Installs an app from a template.", args: &[need("id", "From templates."), need("project_id", "From overview."), need("name", "A name for the app.")] },
     Tool { name: "create_database", role: D, method: "POST", path: "/api/databases", about: "Creates a private database in a project.", args: &[need("project_id", "From overview."), need("name", "A name."), need("engine", "From database_engines."), need("version", "From database_engines.")] },
     Tool { name: "database_action", role: D, method: "POST", path: "/api/databases/{id}/actions/{action}", about: "Restarts, starts or stops a database.", args: &[DB, one("action", &["restart", "start", "stop"], "What to do.")] },
     Tool { name: "start_backup", role: D, method: "POST", path: "/api/backups", about: "Backs up a database or a volume now.", args: &[one("kind", &["database", "volume"], "What to back up."), need("target", "The database's id or the volume's docker_name."), may("place", Kind::Text, "Storage id from backups; empty keeps it on this server.")] },
@@ -258,9 +260,11 @@ const NOT_TOOLS: &[(&str, &str)] = &[
     ("DELETE", "/api/apps/{id}"), ("DELETE", "/api/databases/{id}"), ("PATCH", "/api/databases/{id}"), ("DELETE", "/api/apps/{id}/volumes/{vid}"),
     ("DELETE", "/api/backups/{id}"), ("POST", "/api/backups/{id}/restore"), ("GET", "/api/backups/{id}/download"),
     ("PUT", "/api/backup-plans"), ("DELETE", "/api/backup-plans/{id}"), ("PUT", "/api/projects/{id}"), ("DELETE", "/api/projects/{id}"),
+    ("GET", "/api/templates/{id}"), ("GET", "/api/templates/{id}/images/{n}"), ("GET", "/api/kept"), ("DELETE", "/api/kept/{key}"),
     // The server and its protection.
     ("PUT", "/api/server"), ("PUT", "/api/shield"), ("POST", "/api/services/{id}"), ("POST", "/api/clean"),
-    ("GET", "/api/upgrade"), ("POST", "/api/upgrade"), ("GET", "/api/upgrade/latest"), ("POST", "/api/upgrade/points"), ("POST", "/api/upgrade/restore/{id}"),
+    ("GET", "/api/security"), ("POST", "/api/security/{step}/{action}"), ("GET", "/api/checklist"), ("DELETE", "/api/checklist"),
+    ("GET", "/api/upgrade"), ("POST", "/api/upgrade"), ("PUT", "/api/upgrade"), ("GET", "/api/upgrade/latest"), ("POST", "/api/upgrade/points"), ("POST", "/api/upgrade/restore/{id}"),
     // Not request and answer, or for machines.
     ("ANY", "/api/apps/{id}/terminal"), ("ANY", "/api/databases/{id}/terminal"), ("GET", "/api/health"),
     ("POST", "/api/hooks/github"), ("POST", "/api/hooks/app/{id}"),

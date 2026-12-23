@@ -5,6 +5,7 @@
   import Frame from '../lib/Frame.svelte';
   import Page from '../lib/Page.svelte';
   import { attempt, can, setTheme, shared, theme, type Theme } from '../lib/state.svelte';
+  import Kept from '../lib/Kept.svelte';
   import Services from '../lib/Services.svelte';
   import Status from '../lib/Status.svelte';
 
@@ -147,6 +148,7 @@
   </Frame>
   {#if can.admin}
     <Services />
+    <Kept />
     <Frame title="Panel address">
     {#snippet actions()}<button class="btn btn-main" form="panel-address">Save</button>{/snippet}
     <form id="panel-address" class="flex max-w-xl flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/server', { panel_domain: domain }); await loadServer(); }, 'Saved'); }}>

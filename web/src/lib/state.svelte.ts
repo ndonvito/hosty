@@ -29,6 +29,10 @@ export const can = {
   get whole() {
     return !!shared.user && !shared.user.projects;
   },
+  /** Whether this person may delete a project, or what is in it. */
+  remove(project: string) {
+    return can.admin || (can.deploy && !!shared.user?.owns.includes(project));
+  },
   get create() {
     return can.deploy && can.whole;
   },

@@ -1,6 +1,6 @@
 //! Messages to the owner: email, chat services and webhooks.
 use crate::{Ctx, db};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,12 +16,13 @@ pub enum Event {
     Cron,
     Backup,
     BackupDone,
+    Disk,
     Server,
     News,
 }
 impl Event {
-    pub const ALL: [&'static str; 10] =
-        ["deploy_started", "deployed", "deploy_failed", "down", "certificate", "cron", "backup", "backup_done", "server", "news"];
+    pub const ALL: [&'static str; 11] =
+        ["deploy_started", "deployed", "deploy_failed", "down", "certificate", "cron", "backup", "backup_done", "disk", "server", "news"];
     /// These never belong to a project.
     pub const SERVER: [&'static str; 2] = ["server", "news"];
     fn id(self) -> &'static str {
@@ -63,8 +64,8 @@ impl About {
         let (from, id, page) = match self {
             Self::Server => return Ok((None, if event == Event::Backup || event == Event::BackupDone { "/backups" } else { "/monitoring" }.into())),
             Self::Upgrade => return Ok((None, "/settings/upgrades".into())),
-            Self::App(i) => ("apps x WHERE x.id=?", i, if matches!(event, Event::Down) { "/logs" } else if event == Event::Cron { "/crons" } else { "/deployments" }),
-            Self::Database(i) => ("databases x WHERE x.id=?", i, if matches!(event, Event::Down) { "/logs" } else { "/backups" }),
+            Self::App(i) => ("apps x WHERE x.id=?", i, if matches!(event, Event::Down) { "/logs" } else if event == Event::Cron { "/crons" } else if event == Event::Disk { "/storage" } else { "/deployments" }),
+            Self::Database(i) => ("databases x WHERE x.id=?", i, if matches!(event, Event::Down) { "/logs" } else if event == Event::Disk { "/monitoring" } else { "/backups" }),
             Self::Volume(n) => ("apps x JOIN volumes v ON v.app_id=x.id WHERE v.docker_name=?", n, "/storage"),
             Self::Host(h) => ("apps x JOIN domains d ON d.app_id=x.id WHERE d.host=?", h, "/domains"),
         };
@@ -156,7 +157,13 @@ async fn email(t: &Target, title: &str, text: &str) -> Result<()> {
     if !t.username.is_empty() {
         b = b.credentials(Credentials::new(t.username.clone(), t.secret.clone()));
     }
-    b.build().send(message(t, title, text)?).await?;
+    let letter = message(t, title, text)?;
+    let r = b.build().send(letter).await;
+    // Nothing answered at all: usually the server's provider, not a typing mistake.
+    if r.as_ref().is_err_and(|e| e.is_timeout() || e.to_string().to_lowercase().starts_with("connection error")) {
+        bail!("{host} does not answer on port {port}. Check the name. Many hosting providers block the mail ports 25, 465 and 587: ask yours to open them, or use another port that the mail service offers, such as 2525.");
+    }
+    r?;
     Ok(())
 }
 
@@ -275,5 +282,6 @@ mod tests {
         assert!(!t("https://discord.gg/abc") && !t("https://notdiscord.com/api/webhooks/1/x") && !t("http://discord.com/api/webhooks/1/x"));
         assert_eq!(Event::News.id(), "news");
         assert_eq!(Event::Down.id(), "down");
+        assert_eq!(Event::Disk.id(), "disk");
     }
 }

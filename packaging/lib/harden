@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Secures the server, one step at a time. The installer and the panel use it,
+# and it works by hand:
+#
+#   sudo /usr/local/lib/hosty/harden status
+#   sudo /usr/local/lib/hosty/harden firewall|updates|fail2ban on|off
+#   sudo /usr/local/lib/hosty/harden ssh on      only keys; undone after 10 minutes
+#   sudo /usr/local/lib/hosty/harden ssh keep    until somebody confirms it
+#   sudo /usr/local/lib/hosty/harden ssh off     passwords work again
+set -Eeuo pipefail
+
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+SSH_CONF=/etc/ssh/sshd_config.d/00-hosty.conf
+# Undoes the change at the next boot, because a restart ends the timer.
+SSH_BOOT=/etc/tmpfiles.d/hosty-ssh.conf
+SSH_TIMER=hosty-ssh-revert
+SSH_UNTIL=/run/hosty-ssh-until
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+need() {
+  local p missing=()
+  for p in "$@"; do
+    [[ $(dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null) == installed ]] || missing+=("$p")
+  done
+  ((${#missing[@]})) || return 0
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+  apt-get -qq -o DPkg::Lock::Timeout=60 update >&2 || true
+  apt-get -qq -o DPkg::Lock::Timeout=60 install -y "${missing[@]}" >/dev/null ||
+    die "cannot install ${missing[*]}. The server may be installing updates; try again in a few minutes."
+}
+
+sshd_config() {
+  # sshd refuses to look at its own configuration without this folder.
+  mkdir -p /run/sshd
+  sshd -T 2>/dev/null || true
+}
+# Every port where SSH listens now, whatever the configuration says.
+ssh_ports() {
+  {
+    sshd_config | awk '$1 == "port" {print $2}'
+    ss -Hltnp | awk '/"sshd"/ {n = split($4, a, ":"); print a[n]}'
+    if systemctl is-active -q ssh.socket; then systemctl show ssh.socket -P Listen | grep -oE ':[0-9]+ ' | tr -d ': ' || true; fi
+  } | sort -un
+}
+# Another program that decides about the firewall; two of them would fight.
+other_firewall() {
+  local s
+  for s in firewalld netfilter-persistent nftables; do
+    if systemctl is-active -q "$s"; then echo "$s"; return; fi
+  done
+}
+firewall_on() { command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; }
+updates_on() {
+  [[ $(dpkg-query -W -f '${db:Status-Status}' unattended-upgrades 2>/dev/null) == installed ]] &&
+    apt-config dump APT::Periodic::Unattended-Upgrade | grep -qvE '"0?"'
+}
+passwords_on() { grep -qi '^passwordauthentication yes' <<<"$(sshd_config)"; }
+
+# People who can control the server, and whether they have an SSH key.
+admins() {
+  local user home uid shell groups
+  while IFS=: read -r user _ uid _ _ home shell; do
+    [[ $shell != */nologin && $shell != */false ]] || continue
+    groups=" $(id -nG "$user" 2>/dev/null) "
+    [[ $uid == 0 || $groups == *" sudo "* || $groups == *" admin "* ]] || continue
+    if grep -qsE '^[^#]*(ssh-|ecdsa-|sk-)' "$home/.ssh/authorized_keys"; then echo "$user yes"; else echo "$user no"; fi
+  done < <(getent passwd)
+}
+
+# Programs that the firewall would cut off from the internet, as JSON.
+# Containers are not among them: Docker opens their ports past the firewall.
+would_close() {
+  local ssh
+  ssh=$(ssh_ports | tr '\n' ' ')
+  ss -Hltunp | awk -v open=" ${ssh}80 443 8443 " '
+    {
+      n = split($5, a, ":"); port = a[n]; host = substr($5, 1, length($5) - length(port) - 1)
+      if (host ~ /^(127\.|\[::1\]|\[::ffff:127\.)/ || host ~ /%lo$/) next
+      # Asking for an address is always allowed.
+      if ($1 == "udp" && (port == 68 || port == 546)) next
+      if ($1 == "tcp" && index(open, " " port " ")) next
+      name = "unknown"
+      if (match($0, /\(\("[^"]+"/)) name = substr($0, RSTART + 3, RLENGTH - 4)
+      if (name == "docker-proxy") next
+      if (!seen[port $1 name]++) print port "\t" $1 "\t" name
+    }' | jq -Rn '[inputs | split("\t") | {port: (.[0] | tonumber), kind: .[1], name: .[2]}]'
+}
+
+status() {
+  local state=keys until=null seen=false
+  if passwords_on; then
+    state=passwords
+  elif systemctl is-active -q $SSH_TIMER.timer; then
+    state=trial
+    until=$(cat $SSH_UNTIL 2>/dev/null || echo null)
+    if [[ $until != null ]] && journalctl -q --since "@$((until - 600))" -u ssh.service --no-pager 2>/dev/null | grep -q 'Accepted publickey'; then seen=true; fi
+  fi
+  jq -n --arg state "$state" --argjson until "$until" --argjson seen "$seen" \
+    --argjson ours "$([[ -f $SSH_CONF ]] && echo true || echo false)" \
+    --argjson firewall "$(firewall_on && echo true || echo false)" --arg other "$(other_firewall)" \
+    --argjson closes "$(would_close)" --argjson ports "$(ssh_ports | jq -Rn '[inputs | tonumber]')" \
+    --argjson updates "$(updates_on && echo true || echo false)" \
+    --argjson fail2ban "$(systemctl is-active -q fail2ban && echo true || echo false)" \
+    --argjson admins "$(admins | jq -Rn '[inputs | split(" ") | {name: .[0], key: (.[1] == "yes")}]')" \
+    '{firewall: {on: $firewall, other: $other, closes: $closes, ssh_ports: $ports}, updates: {on: $updates}, fail2ban: {on: $fail2ban},
+      ssh: {state: $state, until: $until, seen: $seen, ours: $ours, admins: $admins}}'
+}
+
+firewall() {
+  if [[ $1 == off ]]; then
+    if firewall_on; then ufw disable >/dev/null; fi
+    return
+  fi
+  local other ports p
+  other=$(other_firewall)
+  [[ -z $other ]] || die "$other already controls the firewall of this server. Open ports 80, 443 and 8443 there instead."
+  need ufw
+  ports=$(ssh_ports)
+  [[ -n $ports ]] || die "cannot tell which port SSH uses, so the firewall stays off"
+  for p in $ports 80 443 8443; do ufw allow "$p/tcp" >/dev/null; done
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  ufw --force enable >/dev/null
+}
+
+updates() {
+  local n=1
+  if [[ $1 == off ]]; then n=0; else need unattended-upgrades; fi
+  printf 'APT::Periodic::Update-Package-Lists "%s";\nAPT::Periodic::Unattended-Upgrade "%s";\n' $n $n >/etc/apt/apt.conf.d/20auto-upgrades
+}
+
+fail2ban() {
+  if [[ $1 == off ]]; then
+    systemctl disable -q --now fail2ban 2>/dev/null || true
+    return
+  fi
+  need fail2ban python3-systemd
+  local ports
+  ports=$(ssh_ports | paste -sd,)
+  install -m 644 "$HERE/fail2ban-filter.conf" /etc/fail2ban/filter.d/hosty.conf
+  sed "s/@SSH_PORTS@/${ports:-ssh}/" "$HERE/fail2ban-jail.conf" >/etc/fail2ban/jail.d/hosty.conf
+  systemctl enable -q fail2ban
+  systemctl restart fail2ban
+}
+
+# With socket activation SSH may not be running; the next login reads the file.
+reload_ssh() { systemctl try-reload-or-restart ssh; }
+ssh_undo() {
+  rm -f $SSH_CONF $SSH_BOOT $SSH_UNTIL
+  reload_ssh
+}
+ssh_login() {
+  case $1 in
+    keep)
+      [[ -f $SSH_CONF ]] || die "passwords are on again already, because the 10 minutes are over. Start again."
+      # Before the timer, so nothing can undo it halfway.
+      rm -f $SSH_BOOT
+      systemctl stop $SSH_TIMER.timer 2>/dev/null || true
+      rm -f $SSH_UNTIL
+      [[ -f $SSH_CONF ]] || die "passwords are on again already, because the 10 minutes are over. Start again."
+      ;;
+    off)
+      systemctl stop $SSH_TIMER.timer 2>/dev/null || true
+      ssh_undo
+      ! passwords_on || return 0
+      die "passwords stay off: another file in /etc/ssh turns them off"
+      ;;
+    on)
+      if ! passwords_on; then return; fi
+      admins | grep -q ' yes$' || die "nobody who controls this server has an SSH key yet. Add one first, or you would lock yourself out."
+      mkdir -p /etc/ssh/sshd_config.d
+      printf '# Written by hosty\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' >$SSH_CONF
+      if ! sshd -t 2>/dev/null || passwords_on; then
+        rm -f $SSH_CONF
+        die "SSH did not accept the change, so passwords stay on"
+      fi
+      printf 'r! %s\nr! %s\n' $SSH_CONF $SSH_BOOT >$SSH_BOOT
+      echo $(($(date +%s) + 600)) >$SSH_UNTIL
+      systemctl stop $SSH_TIMER.timer 2>/dev/null || true
+      # Holds everything it needs, so it works whatever happens to this script.
+      if ! systemd-run -q --collect --unit=$SSH_TIMER --on-active=10min --timer-property=AccuracySec=1s \
+        /bin/sh -c "rm -f $SSH_CONF $SSH_BOOT $SSH_UNTIL; systemctl try-reload-or-restart ssh"; then
+        ssh_undo
+        die "cannot plan the way back, so passwords stay on"
+      fi
+      reload_ssh
+      ;;
+  esac
+}
+
+[[ $EUID -eq 0 ]] || die "run this with sudo"
+case "${1:-} ${2:-}" in
+  "status ") status ;;
+  "firewall on" | "firewall off" | "updates on" | "updates off" | "fail2ban on" | "fail2ban off") "$1" "$2" ;;
+  "ssh on" | "ssh off" | "ssh keep") ssh_login "$2" ;;
+  *) die "usage: harden status | firewall|updates|fail2ban on|off | ssh on|keep|off" ;;
+esac

@@ -4,8 +4,8 @@
   import { untrack } from 'svelte';
   import { api, get, type Detail, type GitSource } from '../lib/api';
   import Copy from '../lib/Copy.svelte';
-  import Dialog from '../lib/Dialog.svelte';
   import Frame from '../lib/Frame.svelte';
+  import Remove from '../lib/Remove.svelte';
   import { attempt, can, go } from '../lib/state.svelte';
 
   let { d, load, part }: { d: Detail; load: () => Promise<void>; part: 'source' | 'resources' | 'protection' | 'advanced' } = $props();
@@ -36,9 +36,7 @@
   }
   const methods = [['auto', 'Detect automatically'], ['dockerfile', 'Dockerfile'], ['railpack', 'Railpack'], ['static', 'Static site'], ['compose', 'Docker Compose']].map(([value, label]) => ({ value, label }));
   const strategies = [['auto', 'Choose automatically'], ['rolling', 'Keep the old one until the new one answers'], ['recreate', 'Stop the old one first']].map(([value, label]) => ({ value, label }));
-  let remove: Dialog;
-  let data = $state(false);
-  let confirm = $state('');
+  let remove = $state() as Remove;
 </script>
 
 <!-- A tab with one section has Save in its header; with several it is in the last one. -->
@@ -146,18 +144,9 @@
   {/if}
 </form>
 
-{#if part === 'advanced' && can.admin}
+{#if part === 'advanced' && can.remove(d.app.project_id)}
   <Frame title="Delete app" sub="Removes the app, its domains and its deployment history.">
-    {#snippet actions()}<button class="btn btn-bad" onclick={() => { data = false; confirm = ''; remove.open(); }}>Delete app</button>{/snippet}
+    {#snippet actions()}<button class="btn btn-bad" onclick={() => remove.open()}>Delete app</button>{/snippet}
   </Frame>
+  <Remove bind:this={remove} kind="app" id={d.app.id} name={d.app.name} data={!!d.volumes.length || compose} ondone={() => go(`/projects/${d.app.project_id}`)} />
 {/if}
-<Dialog bind:this={remove} bad title="Delete {d.app.name}?" action="Delete app"
-  onsubmit={async () => { await api('DELETE', `/apps/${d.app.id}?delete_data=${data}`); go('/'); }}>
-  {#if d.volumes.length}
-    <label class="flex items-start gap-2.5"><input class="mt-1" type="checkbox" bind:checked={data} /><span>Also delete the data in {d.volumes.length === 1 ? 'its volume' : `its ${d.volumes.length} volumes`}<span class="hint block">This cannot be undone. Otherwise the volumes stay on the server.</span></span></label>
-  {/if}
-  <div class="field">
-    <label for="confirm">Type <span class="font-mono">{d.app.slug}</span> to confirm</label>
-    <input class="input font-mono" id="confirm" required pattern={d.app.slug} autocomplete="off" autocapitalize="none" bind:value={confirm} />
-  </div>
-</Dialog>

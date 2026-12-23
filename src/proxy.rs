@@ -1,7 +1,7 @@
 //! The reverse proxy: accepts connections, picks the app by hostname and
 //! forwards the request to its container.
 use crate::{
-    Ctx, net,
+    Ctx, copies, net,
     shield::{Connection, Preset, Verdict},
     stats::Hit,
 };
@@ -39,12 +39,16 @@ pub struct AppRoute {
     pub preset: Preset,
     pub in_flight: Arc<AtomicUsize>,
     pub sent: Arc<AtomicU64>,
+    /// Whether to save pages and show them while the app does not answer.
+    pub copies: bool,
 }
 #[derive(Clone)]
 pub enum Target {
     App(Arc<AppRoute>),
     Redirect(String),
     Panel,
+    /// Its app was deleted.
+    Gone,
 }
 #[derive(Clone)]
 pub struct Route {
@@ -93,11 +97,12 @@ impl Drop for InFlight {
         self.0.fetch_sub(1, SeqCst);
     }
 }
-/// Also adds up the bytes sent.
+/// Also adds up the bytes sent, and hands them on to be saved.
 struct Guarded {
     body: Incoming,
     _guard: InFlight,
     sent: Arc<AtomicU64>,
+    copy: Option<copies::Writer>,
 }
 impl HttpBody for Guarded {
     type Data = bytes::Bytes;
@@ -111,6 +116,19 @@ impl HttpBody for Guarded {
             && let Some(d) = f.data_ref()
         {
             self.sent.fetch_add(d.len() as u64, Relaxed);
+            if self.copy.as_mut().is_some_and(|c| !c.push(d)) {
+                self.copy = None;
+            }
+        }
+        match &f {
+            Poll::Ready(Some(Err(_))) => self.copy = None,
+            // Whoever sends this does not have to ask again after the last part.
+            Poll::Ready(f) if f.is_none() || self.body.is_end_stream() => {
+                if let Some(c) = self.copy.take() {
+                    c.finish();
+                }
+            }
+            _ => {}
         }
         f
     }
@@ -363,6 +381,7 @@ async fn handle(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: IpAddr, entry: Ent
             "Certificate pending",
             "The panel opens here as soon as its certificate is ready.",
         ),
+        Target::Gone => page(StatusCode::GONE, "This site was removed", "Its owner took it down, so there is nothing to see at this address any more."),
         Target::Redirect(to) => {
             let q = req.uri().path_and_query().map_or("/", |p| p.as_str());
             redirect(StatusCode::PERMANENT_REDIRECT, &format!("{to}{q}"))
@@ -440,8 +459,9 @@ async fn forward(
     https: bool,
 ) -> Response<Body> {
     let guard = InFlight::new(&app.in_flight);
+    let copy = app.copies.then(|| copies::Ask::new(host, &req)).flatten();
     let Some(addr) = app.addr else {
-        return page(StatusCode::SERVICE_UNAVAILABLE, "This site is offline", "It is stopped or has not been published yet. If it is yours, start it in your panel.");
+        return offline(ctx, app, copy.as_ref(), StatusCode::SERVICE_UNAVAILABLE, "This site is offline", "It is stopped or has not been published yet. If it is yours, start it in your panel.").await;
     };
     let upgrade = (req.version() == Version::HTTP_11 && req.method() == Method::GET)
         .then(|| req.headers().get(header::UPGRADE).cloned())
@@ -482,11 +502,17 @@ async fn forward(
         }
     }
 
+    let slot = copy.as_ref().and_then(|c| ctx.copies.due(&app.app_id, c));
+    if slot.is_some() {
+        // A compressed page could not get the note that it is a copy.
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
+
     let mut res = match ctx.http.request(Request::from_parts(parts, Body::new(body))).await {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!("{} did not answer: {e}", app.app_id);
-            return page(StatusCode::BAD_GATEWAY, "This site is not answering", "It may be starting or have a problem. If it is yours, its logs show more.");
+            return offline(ctx, app, copy.as_ref(), StatusCode::BAD_GATEWAY, "This site is not answering", "It may be starting or have a problem. If it is yours, its logs show more.").await;
         }
     };
     if res.status() == StatusCode::SWITCHING_PROTOCOLS
@@ -505,7 +531,17 @@ async fn forward(
     strip_hop_by_hop(res.headers_mut());
     let (mut p, b) = res.into_parts();
     p.version = Version::default();
-    Response::from_parts(p, Body::new(Guarded { body: b, _guard: guard, sent: app.sent.clone() }))
+    let copy = slot.zip(copy).and_then(|(s, c)| ctx.copies.writer(s, &app.app_id, &c, p.status, &p.headers));
+    Response::from_parts(p, Body::new(Guarded { body: b, _guard: guard, sent: app.sent.clone(), copy }))
+}
+/// A saved copy of what was asked for, or else a page that says why there is none.
+async fn offline(ctx: &Ctx, app: &AppRoute, ask: Option<&copies::Ask>, status: StatusCode, title: &str, text: &str) -> Response<Body> {
+    if let Some(a) = ask
+        && let Some(r) = ctx.copies.find(&app.app_id, a).await
+    {
+        return r;
+    }
+    page(status, title, text)
 }
 
 /// Waits until requests to a replaced container are finished.

@@ -28,12 +28,12 @@ pub fn is(app: &App) -> bool {
 pub fn dir(ctx: &Ctx, app: &str) -> PathBuf {
     ctx.cfg.data_dir.join("compose").join(app)
 }
-fn project(app: &App) -> String {
-    format!("hosty-{}", app.slug)
+pub fn project(slug: &str) -> String {
+    format!("hosty-{slug}")
 }
 fn docker(app: &App) -> Command {
     let mut c = Command::new("docker");
-    c.args(["compose", "--progress=plain", "--project-name", &project(app)]);
+    c.args(["compose", "--progress=plain", "--project-name", &project(&app.slug)]);
     c
 }
 
