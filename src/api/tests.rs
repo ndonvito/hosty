@@ -370,6 +370,54 @@ async fn deploys_routes_and_rolls_back() {
 }
 
 #[tokio::test]
+async fn restarts_and_new_domains_need_no_deployment() {
+    let s = Server::new().await;
+    let (app, d) = s.app(json!({"V": "one"})).await;
+    s.wait(&d).await;
+    let count = async || s.ok("GET", &format!("/api/apps/{app}"), json!({})).await["deployments"].as_array().unwrap().len();
+    s.docker.history.lock().unwrap().clear();
+
+    // A domain only changes where the proxy sends visitors.
+    let added = s.ok("POST", &format!("/api/apps/{app}/domains"), json!({"host": "new.example.com"})).await;
+    let path = format!("/api/apps/{app}/domains/{}", added["id"].as_str().unwrap());
+    s.ok("PATCH", &path, json!({"https": false})).await;
+    assert!(s.visit("new.example.com", "/").await.1.contains("V=one"));
+    s.ok("DELETE", &path, json!({})).await;
+    assert_eq!(s.visit("new.example.com", "/").await.0, 404);
+    assert!(s.docker.history.lock().unwrap().is_empty(), "the container must not be touched");
+
+    // The same container again. Changed variables wait for "apply".
+    s.ok("PUT", &format!("/api/apps/{app}/env"), json!({"V": "two"})).await;
+    s.ok("POST", &format!("/api/apps/{app}/actions/restart"), json!({})).await;
+    let h = s.docker.history.lock().unwrap().clone();
+    assert!(h.len() == 2 && h[0].starts_with("stop ") && h[1] == h[0].replace("stop", "start"), "{h:?}");
+    assert!(s.visit(HOST, "/").await.1.contains("V=one"));
+    assert_eq!(count().await, 1);
+
+    s.ok("POST", &format!("/api/apps/{app}/actions/stop"), json!({})).await;
+    assert_eq!(s.call("POST", &format!("/api/apps/{app}/actions/restart"), json!({})).await.0, 400);
+    s.ok("POST", &format!("/api/apps/{app}/actions/start"), json!({})).await;
+
+    // The live version stays in the list after many failed ones.
+    let id = app.clone();
+    s.ctx.db.write(move |c| {
+        for i in 0..35 {
+            c.execute("INSERT INTO deployments(id,app_id,status,reason,created_at) VALUES (?,?,'failed','push',?)", rusqlite::params![format!("f{i}"), id, crate::db::now() + 1])?;
+        }
+        Ok(())
+    }).await.unwrap();
+    let list = s.ok("GET", &format!("/api/apps/{app}"), json!({})).await["deployments"].as_array().unwrap().clone();
+    assert!(list.len() == 31 && list[30]["status"] == "live", "{}", list.len());
+
+    // Clearing the cache is a normal deployment, and is asked for until a build succeeds.
+    let v = s.ok("POST", &format!("/api/apps/{app}/actions/rebuild"), json!({})).await;
+    assert_eq!(s.wait(v["deployment"].as_str().unwrap()).await["status"], "live");
+    let id = app.clone();
+    let (epoch, built): (i64, i64) = s.ctx.db.read(move |c| Ok(c.query_row("SELECT cache_epoch,cache_built FROM apps WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)).await.unwrap();
+    assert_eq!((epoch, built), (1, 0), "an image is not built here");
+}
+
+#[tokio::test]
 async fn a_broken_version_leaves_the_old_one_serving() {
     let s = Server::new().await;
     let (app, d) = s.app(json!({"V": "good"})).await;

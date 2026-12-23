@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/006_disk.sql"),
     include_str!("../migrations/007_owners.sql"),
     include_str!("../migrations/008_copies.sql"),
+    include_str!("../migrations/009_build_cache.sql"),
 ];
 
 /// One writer connection and two readers. SQLite in WAL mode lets readers work

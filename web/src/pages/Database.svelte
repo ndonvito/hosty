@@ -107,7 +107,7 @@
         {#if can.deploy && x.state !== 'creating'}
           <button class="btn" onclick={() => act('restart', 'Restarting')}><RotateCw /> Restart</button>
           {#if x.desired === 'running'}<button class="btn" onclick={() => act('stop', 'Stopped')}><Square /> Stop</button>
-          {:else}<button class="btn btn-main" onclick={() => act('start', 'Started')}><Play /> Start</button>{/if}
+          {:else}<button class="btn btn-main" onclick={() => act('start', 'Running again')}><Play /> Resume</button>{/if}
         {/if}
         {#if can.remove(x.project_id)}<Menu label="More actions" items={[{ text: 'Delete', icon: Trash, bad: true, run: () => remove?.open() }]} />{/if}
       </div>
@@ -172,7 +172,7 @@
 
   <Dialog bind:this={link} title="Connect an app" action="Connect" onsubmit={async () => {
     await api('POST', `/apps/${app}/link`, { database: id, name: variable });
-    say('Added. Restart the app to use it.');
+    say('Added. The app uses it after its next deployment.');
     go(`/apps/${app}/variables`);
   }}>
     <div class="field"><label for="la">App</label><Select id="la" options={d.apps.map((a) => ({ value: a.id, label: a.name }))} bind:value={app} /></div>

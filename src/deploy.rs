@@ -71,6 +71,12 @@ pub struct App {
     pub container_id: Option<String>,
     pub live_port: Option<u16>,
     pub live_deployment: Option<String>,
+    /// Goes up when somebody clears the build cache.
+    #[serde(skip)]
+    pub cache_epoch: i64,
+    /// The last one that a build finished with.
+    #[serde(skip)]
+    pub cache_built: i64,
     #[serde(skip)]
     pub webhook_secret: String,
 }
@@ -114,6 +120,8 @@ impl App {
             container_id: r.get("container_id")?,
             live_port: r.get("live_port")?,
             live_deployment: r.get("live_deployment")?,
+            cache_epoch: r.get("cache_epoch")?,
+            cache_built: r.get("cache_built")?,
             webhook_secret: r.get("webhook_secret")?,
         })
     }
@@ -161,6 +169,23 @@ pub async fn enqueue(ctx: &Ctx, app: &str, reason: &str, rollback_of: Option<Str
         .await?;
     ctx.deploy_wake.notify_one();
     Ok(out)
+}
+
+/// Makes the next build start from nothing. It stays asked for until a build
+/// succeeds, also when a push replaces the deployment that wanted it.
+pub async fn clear_cache(ctx: &Ctx, app: &str) -> Result<()> {
+    let id = app.to_owned();
+    ctx.db.write(move |c| Ok(c.execute("UPDATE apps SET cache_epoch=cache_epoch+1 WHERE id=?", [id])?)).await?;
+    Ok(())
+}
+/// A cleared cache is a new one for tools that keep files between builds.
+fn cache_key(app: &App) -> String {
+    if app.cache_epoch == 0 { app.id.clone() } else { format!("{}-{}", app.id, app.cache_epoch) }
+}
+async fn cache_ready(ctx: &Ctx, app: &App) -> Result<()> {
+    let (id, n) = (app.id.clone(), app.cache_epoch);
+    ctx.db.write(move |c| Ok(c.execute("UPDATE apps SET cache_built=? WHERE id=?", params![n, id])?)).await?;
+    Ok(())
 }
 
 pub async fn cancel(ctx: &Ctx, deployment: &str) -> Result<()> {
@@ -464,13 +489,14 @@ async fn build_from_git(ctx: &Ctx, id: &str, app: &App, snap: &Snapshot, tag: &s
             start_cmd: &app.start_cmd,
             env: &snap.env,
             tag,
-            cache_key: &app.id,
+            cache_key: &cache_key(app),
+            fresh: app.cache_epoch != app.cache_built,
         },
         log,
         cancel,
     )
     .await?;
-    Ok(())
+    cache_ready(ctx, app).await
 }
 
 pub fn network(project: &str) -> String {
@@ -494,6 +520,7 @@ async fn release_compose(ctx: &Arc<Ctx>, id: &str, app: &App, snap: &Snapshot, l
     step(ctx, id, "build").await?;
     log.step("Starting the services").await;
     let (container, port) = compose::up(ctx, app, &snap.env, log, cancel).await?;
+    cache_ready(ctx, app).await?;
     step(ctx, id, "check").await?;
     log.step("Waiting until it answers").await;
     let expected = port.unwrap_or(3000);
@@ -931,6 +958,22 @@ pub async fn set_running(ctx: &Ctx, app: &App, run: bool) -> Result<()> {
             Ok(())
         })
         .await?;
+    refresh_routes(ctx).await
+}
+
+/// Restarts the same container, with the version and settings it has.
+pub async fn restart(ctx: &Ctx, app: &App) -> Result<()> {
+    let c = app.container_id.as_ref().context("deploy the app first")?;
+    anyhow::ensure!(app.desired == "running", "the app is stopped, so start it instead");
+    let id = app.id.clone();
+    let busy: bool = ctx.db.read(move |c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM deployments WHERE app_id=? AND status='running')", [id], |r| r.get(0))?)).await?;
+    anyhow::ensure!(!busy, "a deployment is under way, and it restarts the app anyway");
+    if compose::is(app) {
+        compose::restart(app).await?;
+    } else {
+        ctx.docker.stop(c).await?;
+        ctx.docker.start(c).await?;
+    }
     refresh_routes(ctx).await
 }
 

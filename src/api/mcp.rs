@@ -205,7 +205,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "protection", role: V, method: "GET", path: "/api/shield", about: "Banned addresses and the block and allow lists.", args: &[] },
     Tool { name: "activity", role: A, method: "GET", path: "/api/audit", about: "Who did what.", args: &[] },
 
-    Tool { name: "app_action", role: D, method: "POST", path: "/api/apps/{id}/actions/{action}", about: "Deploys, restarts with new settings (apply), starts or stops an app.", args: &[APP, one("action", &["deploy", "apply", "start", "stop"], "What to do.")] },
+    Tool { name: "app_action", role: D, method: "POST", path: "/api/apps/{id}/actions/{action}", about: "Deploys an app, also without its build cache (rebuild), restarts it as it is or with new settings (apply), starts or stops it.", args: &[APP, one("action", &["deploy", "rebuild", "restart", "apply", "start", "stop"], "What to do.")] },
     Tool { name: "cancel_deployment", role: D, method: "POST", path: "/api/deployments/{id}/cancel", about: "Stops a deployment that is queued or running.", args: &[DEPLOYMENT] },
     Tool { name: "rollback", role: D, method: "POST", path: "/api/deployments/{id}/rollback", about: "Returns to an earlier version.", args: &[DEPLOYMENT] },
     Tool { name: "create_app", role: D, method: "POST", path: "/api/apps", about: "Creates an app from a Git repository or a Docker image and deploys it.", args: &[

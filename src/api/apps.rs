@@ -253,7 +253,9 @@ async fn detail(State(ctx): Cx, Viewer(u): Viewer, Path(id): Path<String>) -> Ou
                         "redirect_to": r.get::<_, String>(3)?, "cert_error": r.get::<_, String>(4)?, "cert_until": r.get::<_, i64>(5)?, "dns_by_hosty": r.get::<_, bool>(6)?}))
                 },
             )?;
-            let p = db::rows(c, &format!("SELECT {DEPLOYMENT} FROM deployments d WHERE app_id=? ORDER BY created_at DESC,rowid DESC LIMIT 30"), [&id], |r| {
+            // The live one always, however many failed after it.
+            let recent = "SELECT rowid FROM deployments WHERE app_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 30";
+            let p = db::rows(c, &format!("SELECT {DEPLOYMENT} FROM deployments d WHERE app_id=?1 AND (status='live' OR rowid IN ({recent})) ORDER BY created_at DESC,rowid DESC"), [&id], |r| {
                 Ok(parsed(r.get(0)?))
             })?;
             let (project, created): (String, i64) =
@@ -421,14 +423,23 @@ async fn action(State(ctx): Cx, Deployer(u): Deployer, Extension(v): Extension<V
             out["deployment"] = json!(deploy::enqueue(&ctx, &id, "manual", None).await?);
             "deployed app"
         }
+        "rebuild" => {
+            deploy::clear_cache(&ctx, &id).await?;
+            out["deployment"] = json!(deploy::enqueue(&ctx, &id, "manual", None).await?);
+            "deployed app without the build cache"
+        }
+        "restart" => {
+            deploy::restart(&ctx, &app).await?;
+            "restarted app"
+        }
         "apply" if compose::is(&app) => {
             out["deployment"] = json!(deploy::enqueue(&ctx, &id, "manual", None).await?);
-            "restarted app"
+            "applied new settings to app"
         }
         "apply" => {
             let live = app.live_deployment.clone().context("deploy the app first")?;
             out["deployment"] = json!(deploy::enqueue(&ctx, &id, deploy::APPLY, Some(live)).await?);
-            "restarted app"
+            "applied new settings to app"
         }
         "stop" => {
             deploy::set_running(&ctx, &app, false).await?;

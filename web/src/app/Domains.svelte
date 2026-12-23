@@ -66,7 +66,7 @@
   const label = (h: string) => (h.split('.').length > 2 ? h.split('.').slice(0, -2).join('.') : '@');
 </script>
 
-<Frame title="Addresses" main flush>
+<Frame title="Addresses" sub="Changes here apply at once. The app is not restarted." main flush>
   {#snippet actions()}{#if can.deploy}<button class="btn" onclick={() => { chosen = undefined; host = to = ''; record = true; proxied = false; add.open(); }}>Add domain</button>{/if}{/snippet}
 <ul class="rows">
   {#each d.domains as x (x.id)}

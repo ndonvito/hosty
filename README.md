@@ -10,10 +10,12 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 - From GitHub, any Git server, a Docker image, a Compose file, or one of 22 templates (WordPress, Ghost, Nextcloud, n8n, Umami and more), with pictures, their latest update and whether they fit your server.
 - Pick a branch; every push to it deploys. Pull requests can get their own temporary copy.
 - Builds with your Dockerfile, with Railpack (detects the language), or as a static site.
+- Restart, stop or resume an app without deploying it again. Builds reuse a cache, which you can clear when you redeploy.
 - Deploys without downtime, returns to the old version when the new one fails, and rolls back in one click.
 - Encrypted variables, persistent volumes, memory and CPU limits, live logs, a terminal and cron jobs.
 
 **Domains**
+- Add or change domains while the app keeps running; nothing restarts.
 - Automatic Let's Encrypt certificates, plus a free address for every app before you own a domain.
 - Cloudflare: creates DNS records with a switch at each domain, controls the proxy, issues wildcard certificates and shows visitors' real addresses.
 - When an app is offline, visitors get a saved copy of its public pages, or a friendly message. The address of a deleted app says that the site was removed. Copies can be turned off for each app.

@@ -135,6 +135,8 @@ pub struct Request<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub tag: &'a str,
     pub cache_key: &'a str,
+    /// Uses nothing from earlier builds.
+    pub fresh: bool,
 }
 
 pub async fn image(r: &Request<'_>, log: &Log, cancel: &CancellationToken) -> Result<Kind> {
@@ -153,6 +155,10 @@ pub async fn image(r: &Request<'_>, log: &Log, cancel: &CancellationToken) -> Re
     .await;
     let mut c = Command::new("docker");
     c.args(["buildx", "build", "--builder=default", "--progress=plain", "--load", "--provenance=false", "--tag", r.tag]);
+    if r.fresh {
+        log.step("Building without the cache").await;
+        c.arg("--no-cache");
+    }
     c.args(limits());
     match kind {
         Kind::Dockerfile => {
@@ -167,7 +173,7 @@ pub async fn image(r: &Request<'_>, log: &Log, cancel: &CancellationToken) -> Re
         }
         Kind::Static => {
             let file = r.work.join("static.Dockerfile");
-            tokio::fs::write(&file, static_dockerfile(&dir, r.static_dir, r.build_cmd)?).await?;
+            tokio::fs::write(&file, static_dockerfile(&dir, r.static_dir, r.build_cmd, r.cache_key)?).await?;
             c.arg("--file").arg(file);
         }
         Kind::Railpack => {
@@ -226,7 +232,7 @@ fn declared_args(dockerfile: &str) -> Vec<String> {
 const NGINX: &str = r#"RUN printf 'server {\n listen 80;\n root /site;\n gzip on;\n gzip_types text/css application/javascript application/json image/svg+xml;\n location / { try_files $uri $uri.html $uri/ /index.html =404; }\n}\n' > /etc/nginx/conf.d/default.conf
 EXPOSE 80
 "#;
-fn static_dockerfile(dir: &Path, out: &str, build_cmd: &str) -> Result<String> {
+fn static_dockerfile(dir: &Path, out: &str, build_cmd: &str, cache_key: &str) -> Result<String> {
     let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)) && !s.split('/').any(|p| p == "..");
     ensure!(safe(out), "the output folder may only contain letters, digits, dots, dashes and slashes");
     ensure!(!build_cmd.contains(['\n', '\r']), "the build command must be a single line");
@@ -235,16 +241,21 @@ fn static_dockerfile(dir: &Path, out: &str, build_cmd: &str) -> Result<String> {
         let from = if out.is_empty() { "." } else { out };
         return Ok(format!("FROM nginx:alpine\nCOPY {from} /site\nRUN rm -rf /site/.git\n{NGINX}"));
     }
+    // Downloaded packages stay in a cache of the app. Yarn 2 and newer can run
+    // from its cache, so it must stay in the image.
+    let old_yarn = std::fs::read_to_string(dir.join("yarn.lock")).is_ok_and(|l| l.contains("# yarn lockfile v1"));
     let (install, lock) = if dir.join("pnpm-lock.yaml").exists() {
-        ("corepack enable && pnpm install --frozen-lockfile", true)
+        ("corepack enable && pnpm install --frozen-lockfile --store-dir /cache/pnpm", true)
+    } else if old_yarn {
+        ("corepack enable && yarn install --cache-folder /cache/yarn", true)
     } else if dir.join("yarn.lock").exists() {
         ("corepack enable && yarn install", true)
     } else if dir.join("package-lock.json").exists() {
-        ("npm ci", true)
+        ("npm ci --cache /cache/npm", true)
     } else {
-        ("npm install", dir.join("package.json").exists())
+        ("npm install --cache /cache/npm", dir.join("package.json").exists())
     };
-    let install = if lock { format!("RUN {install}\n") } else { String::new() };
+    let install = if lock { format!("RUN --mount=type=cache,id=hosty-{cache_key},target=/cache {install}\n") } else { String::new() };
     let out = if out.is_empty() { "dist" } else { out };
     Ok(format!(
         "FROM node:22-alpine AS build\nWORKDIR /src\nCOPY . .\n{install}RUN {build_cmd}\nFROM nginx:alpine\nCOPY --from=build /src/{out} /site\n{NGINX}"
@@ -301,9 +312,12 @@ mod tests {
     fn args_and_static() {
         assert_eq!(declared_args("FROM x\nARG A=1 B\n  arg C\nRUN ARG"), ["A", "B", "C"]);
         let d = tempfile::tempdir().unwrap();
-        assert!(static_dockerfile(d.path(), "../etc", "").is_err());
-        assert!(static_dockerfile(d.path(), "dist", "x\nUSER root").is_err());
-        assert!(static_dockerfile(d.path(), "", "").unwrap().contains("COPY . /site"));
+        assert!(static_dockerfile(d.path(), "../etc", "", "k").is_err());
+        assert!(static_dockerfile(d.path(), "dist", "x\nUSER root", "k").is_err());
+        assert!(static_dockerfile(d.path(), "", "", "k").unwrap().contains("COPY . /site"));
+        std::fs::write(d.path().join("package-lock.json"), "").unwrap();
+        let f = static_dockerfile(d.path(), "", "npm run build", "k").unwrap();
+        assert!(f.contains("RUN --mount=type=cache,id=hosty-k,target=/cache npm ci --cache /cache/npm\n"), "{f}");
     }
     #[tokio::test]
     async fn cancel_stops_a_command() {

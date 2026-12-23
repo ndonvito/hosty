@@ -19,8 +19,8 @@
 
 {#if changed && d.app.live_deployment}
   <div class="note flex flex-wrap items-center justify-between gap-3">
-    <p>Restart the app to use the new volumes.</p>
-    <button class="btn btn-main" onclick={() => attempt(async () => { await apply(); changed = false; })}>Restart now</button>
+    <p>The app gets its changed volumes when you apply them.</p>
+    <button class="btn btn-main" onclick={() => attempt(async () => { await apply(); changed = false; })}>Apply now</button>
   </div>
 {/if}
 <Frame title="Disk use" sub="Volumes and files that the app writes, measured every hour. Images are not counted.">

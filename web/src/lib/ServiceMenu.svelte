@@ -25,8 +25,8 @@
     const v: Item[] = [];
     if (url) v.push({ text: 'Open', icon: ExternalLink, href: url });
     if (can.deploy && ready) {
-      if (running) v.push({ text: 'Restart', icon: RotateCw, run: () => act(kind === 'app' ? 'apply' : 'restart', `${name} is restarting`) }, { text: 'Stop', icon: Square, run: () => act('stop', `${name} was stopped`) });
-      else v.push({ text: 'Start', icon: Play, run: () => act('start', `${name} was started`) });
+      if (running) v.push({ text: 'Restart', icon: RotateCw, run: () => act('restart', `${name} ${kind === 'app' ? 'was restarted' : 'is restarting'}`) }, { text: 'Stop', icon: Square, run: () => act('stop', `${name} was stopped`) });
+      else v.push({ text: 'Resume', icon: Play, run: () => act('start', `${name} is running again`) });
     }
     if (can.remove(project)) v.push({ text: 'Delete', icon: Trash, bad: true, run: () => remove.open() });
     return v;

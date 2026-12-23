@@ -140,6 +140,12 @@ pub async fn up(ctx: &Ctx, app: &App, env: &BTreeMap<String, String>, log: &Log,
     let ready = dir.join("hosty.json");
     crypto::write_private(&ready, config.to_string().as_bytes())?;
     ctx.docker.ensure_network(&deploy::network(&app.project_id)).await?;
+    if app.cache_epoch != app.cache_built {
+        log.step("Building without the cache").await;
+        let mut c = docker(app);
+        c.arg("--project-directory").arg(&base).arg("--file").arg(&ready).args(["build", "--no-cache"]);
+        build::run(c, log, cancel).await.context("the build failed")?;
+    }
     let mut c = docker(app);
     c.arg("--project-directory").arg(&base).arg("--file").arg(&ready).args(["up", "--detach", "--build", "--remove-orphans"]);
     if from_git {
@@ -163,6 +169,9 @@ async fn command(app: &App, args: &[&str]) -> Result<()> {
 }
 pub async fn set_running(app: &App, run: bool) -> Result<()> {
     command(app, &[if run { "start" } else { "stop" }]).await
+}
+pub async fn restart(app: &App) -> Result<()> {
+    command(app, &["restart"]).await
 }
 pub async fn down(ctx: &Ctx, app: &App, with_data: bool) -> Result<()> {
     let mut args = vec!["down", "--remove-orphans"];

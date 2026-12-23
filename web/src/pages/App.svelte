@@ -1,7 +1,7 @@
 <script lang="ts">
   import ExternalLink from '@lucide/svelte/icons/external-link';
   import Play from '@lucide/svelte/icons/play';
-  import Rocket from '@lucide/svelte/icons/rocket';
+  import RotateCw from '@lucide/svelte/icons/rotate-cw';
   import Square from '@lucide/svelte/icons/square';
   import Crons from '../app/Crons.svelte';
   import Deployments from '../app/Deployments.svelte';
@@ -17,6 +17,7 @@
   import History from '../lib/History.svelte';
   import Log from '../lib/Log.svelte';
   import Page from '../lib/Page.svelte';
+  import Redeploy from '../lib/Redeploy.svelte';
   import Report from '../lib/Report.svelte';
   import { attempt, can, go, poll, say, shared } from '../lib/state.svelte';
   import ServiceMenu from '../lib/ServiceMenu.svelte';
@@ -62,8 +63,15 @@
     attempt(async () => {
       await api('POST', `/apps/${id}/actions/${a}`);
       await load();
-      if (a === 'deploy' || a === 'apply') go(`/apps/${id}/deployments`);
+      if (a === 'deploy' || a === 'rebuild' || a === 'apply') go(`/apps/${id}/deployments`);
     }, done);
+  /** The same version again. It can take a while to stop. */
+  let restarting = $state(false);
+  async function restart() {
+    restarting = true;
+    await act('restart', 'Restarted');
+    restarting = false;
+  }
   const compose = $derived(d?.app.source_kind === 'compose' || d?.app.build_type === 'compose');
   /** Where to go when the app is deleted: its project, or the app a preview belongs to. */
   const home = $derived(d?.app.parent_id ? `/apps/${d.app.parent_id}` : `/projects/${d?.app.project_id}`);
@@ -78,14 +86,16 @@
   <Page {title} {sub} crumbs={[{ name: d.project, href: `/projects/${d.app.project_id}` }, ...(titles[tab] ? [{ name: d.app.name, href: `/apps/${id}` }] : [])]}>
     {#snippet bar()}
       <Status {...health({ up: d!.up, desired: d!.app.desired, deployed: !!d!.app.container_id }, busy ? 'running' : d!.deployments[0]?.status)} />
-      <div class="flex gap-2 sm:ml-auto">
+      <div class="flex flex-wrap gap-2 sm:ml-auto">
         {#if main}<a class="btn" href="{main.cert ? 'https' : 'http'}://{main.host}" target="_blank" rel="noreferrer"><ExternalLink /> Open</a>{/if}
         {#if can.deploy}
           {#if d!.app.container_id && !busy}
-            {#if d!.app.desired === 'running'}<button class="btn" onclick={() => act('stop', 'Stopped')}><Square /> Stop</button>
-            {:else}<button class="btn" onclick={() => act('start', 'Started')}><Play /> Start</button>{/if}
+            {#if d!.app.desired === 'running'}
+              <button class="btn" disabled={restarting} onclick={restart}><RotateCw class={restarting ? 'motion-safe:animate-spin' : ''} /> {restarting ? 'Restarting' : 'Restart'}</button>
+              <button class="btn" disabled={restarting} onclick={() => act('stop', 'Stopped')}><Square /> Stop</button>
+            {:else}<button class="btn" onclick={() => act('start', 'Running again')}><Play /> Resume</button>{/if}
           {/if}
-          <button class="btn btn-main" onclick={() => act('deploy')}><Rocket /> {d!.app.live_deployment ? 'Redeploy' : 'Deploy'}</button>
+          <Redeploy text={d!.app.live_deployment ? 'Redeploy' : 'Deploy'} builds={d!.app.source_kind !== 'image'} onrun={(clear) => act(clear ? 'rebuild' : 'deploy')} />
         {/if}
         <ServiceMenu kind="app" {id} name={d!.app.name} project={d!.app.project_id} running={d!.app.desired === 'running'} ready={!!d!.app.container_id && !busy} data={!!d!.volumes.length || compose} onchange={load} ondelete={() => go(home)} />
       </div>
