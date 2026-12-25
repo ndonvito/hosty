@@ -324,10 +324,18 @@ struct Page;
 struct Dist;
 
 /// The dashboard. Its files are stored compressed (see web/vite.config.ts).
-async fn assets(uri: Uri) -> Response {
+async fn assets(State(ctx): Cx, headers: HeaderMap, uri: Uri) -> Response {
     let p = uri.path().trim_start_matches('/');
     if p.starts_with("api/") {
         return not_found().into_response();
+    }
+    // Every page but the sign-in ones, not the files they load.
+    let page = !matches!(p, "_login" | "invite") && (matches!(p, "" | "index.html") || Dist::get(&format!("{p}.gz")).is_none());
+    if page {
+        if let Some(to) = send_away(&ctx, &headers).await {
+            // Not permanent: the same address is the panel after signing in.
+            return (StatusCode::FOUND, [(header::LOCATION, to), (header::CACHE_CONTROL, "no-store".into())]).into_response();
+        }
     }
     let (name, file) = match Dist::get(&format!("{p}.gz")) {
         Some(f) if !p.is_empty() => (p, f),
@@ -346,6 +354,15 @@ async fn assets(uri: Uri) -> Response {
         .header(header::CACHE_CONTROL, cache)
         .body(Body::from(file.data))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Where someone who is not signed in goes instead, when an admin chose a place.
+async fn send_away(ctx: &Ctx, headers: &HeaderMap) -> Option<String> {
+    let to = ctx.db.setting("root_redirect").await.ok()??;
+    if to.is_empty() || whoever(ctx, cookie(headers).map(str::to_owned)).await.is_some() {
+        return None;
+    }
+    Some(to)
 }
 
 // --- First start and sign-in ---

@@ -1663,3 +1663,33 @@ async fn two_factor_login_cannot_be_taken_over() {
     .await;
     assert_eq!(both.iter().filter(|x| **x == 200).count(), 1, "{both:?}");
 }
+
+#[tokio::test]
+async fn strangers_can_be_sent_elsewhere() {
+    let s = Server::new().await;
+    let cookie = s.cookie.lock().unwrap().clone();
+    let get = |path: &'static str, cookie: String| {
+        let s = &s;
+        async move { from(s, "7.7.7.7", "Firefox/1", "GET", path, &cookie, json!({})).await }
+    };
+    // Nothing changes until an address is chosen.
+    assert_ne!(get("/", String::new()).await.0, 302);
+    for bad in ["example.com", "javascript:alert(1)", "/elsewhere"] {
+        assert_eq!(s.call("PUT", "/api/server", json!({"root_redirect": bad})).await.0, 400, "{bad}");
+    }
+    s.ok("PUT", "/api/server", json!({"panel_domain": "panel.example.com"})).await;
+    assert_eq!(s.call("PUT", "/api/server", json!({"root_redirect": "https://Panel.example.com/x"})).await.0, 400);
+    s.ok("PUT", "/api/server", json!({"root_redirect": "https://example.org"})).await;
+    // Saving one setting keeps the other.
+    let now = s.ok("GET", "/api/server", json!({})).await;
+    assert_eq!((now["panel_domain"].as_str(), now["root_redirect"].as_str()), (Some("panel.example.com"), Some("https://example.org")));
+    for path in ["/", "/index.html", "/apps/1", "/anything"] {
+        let r = get(path, String::new()).await;
+        assert_eq!((r.0, r.2["location"].to_str().unwrap()), (302, "https://example.org"), "{path}");
+        assert_ne!(get(path, cookie.clone()).await.0, 302, "{path}");
+    }
+    for path in ["/_login", "/invite", "/api/state"] {
+        assert_ne!(get(path, String::new()).await.0, 302, "{path}");
+    }
+    assert_eq!(get("/", "__Host-hosty=made-up".into()).await.0, 302);
+}

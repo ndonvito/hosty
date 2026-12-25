@@ -12,10 +12,11 @@
 
   let { tab }: { tab: string } = $props();
 
-  interface Server { public_ip: string; docker: { Ok?: string; Err?: string }; panel_domain: string; panel_ready: boolean; panel_error: string | null; panel_dns: Dns | null }
+  interface Server { public_ip: string; docker: { Ok?: string; Err?: string }; panel_domain: string; root_redirect: string; panel_ready: boolean; panel_error: string | null; panel_dns: Dns | null }
   let server = $state<Server>();
   let domain = $state('');
-  const loadServer = () => attempt(async () => { server = await get<Server>('/server'); domain = server.panel_domain; });
+  let redirect = $state('');
+  const loadServer = () => attempt(async () => { server = await get<Server>('/server'); domain = server.panel_domain; redirect = server.root_redirect; });
 
   let sources = $state<GitSource[]>([]);
   const loadGit = () => attempt(async () => (sources = await get('/git')));
@@ -172,6 +173,16 @@
           </div>
         {/if}
       {/if}
+    </form>
+    </Frame>
+    <Frame title="Visitors who are not signed in">
+    {#snippet actions()}<button class="btn btn-main" form="root-redirect">Save</button>{/snippet}
+    <form id="root-redirect" class="flex max-w-xl flex-col gap-4" onsubmit={(e) => { e.preventDefault(); attempt(async () => { await api('PUT', '/server', { root_redirect: redirect }); await loadServer(); }, 'Saved'); }}>
+      <div class="field">
+        <label for="rr">Send them to</label>
+        <input class="input" id="rr" type="url" placeholder="https://example.com" autocapitalize="none" spellcheck="false" bind:value={redirect} />
+        <p class="hint">Then you sign in at <span class="font-mono">{location.origin}/_login</span>, so bookmark it. Leave empty to show the sign-in page to everyone.</p>
+      </div>
     </form>
     </Frame>
   {/if}

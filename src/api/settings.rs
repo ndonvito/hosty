@@ -401,6 +401,7 @@ async fn server(State(ctx): Cx, Viewer(u): Viewer) -> Out {
         "public_ip": ctx.cfg.public_ip,
         "docker": ctx.docker.ping().await.map_err(|e| format!("{e:#}")),
         "panel_domain": panel,
+        "root_redirect": ctx.db.setting("root_redirect").await?.unwrap_or_default(),
         "panel_ready": ctx.certs.has(&panel),
         "panel_error": error,
         "panel_dns": if panel.is_empty() { None } else { Some(certs::dns_state(&ctx, &panel).await) },
@@ -408,23 +409,48 @@ async fn server(State(ctx): Cx, Viewer(u): Viewer) -> Out {
 }
 #[derive(Deserialize)]
 struct ServerPut {
-    panel_domain: String,
+    /// Left out means unchanged, for both.
+    panel_domain: Option<String>,
+    root_redirect: Option<String>,
 }
 async fn server_put(State(ctx): Cx, Admin(u): Admin, Extension(v): Extension<Visitor>, Json(b): Json<ServerPut>) -> Out {
-    let host = if b.panel_domain.trim().is_empty() { String::new() } else { net::clean_host(&b.panel_domain).context("that is not a valid domain")? };
-    let h = host.clone();
+    let old = ctx.db.setting("panel_domain").await?.unwrap_or_default();
+    let host = match &b.panel_domain {
+        None => old.clone(),
+        Some(d) if d.trim().is_empty() => String::new(),
+        Some(d) => net::clean_host(d).context("that is not a valid domain")?,
+    };
+    let to = match &b.root_redirect {
+        None => ctx.db.setting("root_redirect").await?.unwrap_or_default(),
+        Some(t) => t.trim().to_owned(),
+    };
+    if !to.is_empty() {
+        let url = to.parse::<axum::http::Uri>().ok().filter(|x| matches!(x.scheme_str(), Some("http" | "https")));
+        let there = url.as_ref().and_then(|x| x.host()).context("enter a full web address, such as https://example.com")?.to_ascii_lowercase();
+        // It would send visitors round in circles.
+        if there == host || there == ctx.cfg.public_ip {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "that address is this panel. Choose another website".into()));
+        }
+    }
+    let (h, t) = (host.clone(), to.clone());
     ctx.db
         .write(move |c| {
             let n: i64 = c.query_row("SELECT count(*) FROM domains WHERE host=?", [&h], |r| r.get(0))?;
             ensure!(n == 0, "an app already uses this domain");
             db::set_setting(c, "panel_domain", &h)?;
+            db::set_setting(c, "root_redirect", &t)?;
             c.execute("UPDATE certs SET retry_at=0 WHERE host=?", [h])?;
             Ok(())
         })
         .await?;
-    crate::deploy::refresh_routes(&ctx).await?;
-    ctx.cert_wake.notify_one();
-    audit(&ctx, &u, &v, "changed panel domain", &host).await?;
+    if b.panel_domain.is_some() {
+        crate::deploy::refresh_routes(&ctx).await?;
+        ctx.cert_wake.notify_one();
+        audit(&ctx, &u, &v, "changed panel domain", &host).await?;
+    }
+    if b.root_redirect.is_some() {
+        audit(&ctx, &u, &v, "changed where strangers are sent", &to).await?;
+    }
     ok()
 }
 async fn metrics(State(ctx): Cx, Viewer(u): Viewer) -> Out {

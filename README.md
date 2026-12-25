@@ -30,6 +30,7 @@ A small PaaS for one server. Push to Git, and your app is live with HTTPS. One R
 - Restart the server, hosty (with its proxy), Docker or fail2ban from the panel.
 - Limits against floods, form spam and scanners. fail2ban for SSH and the panel.
 - A security log: who opens the panel and from where, failed sign-ins, scanners, refused requests, SSH logins and new SSH keys, with a message when something looks like a break-in. See and end your own sign-ins.
+- Keep the sign-in page out of sight: send visitors who are not signed in to another website, and sign in at `/_login`.
 - Secure the server from the panel: firewall, automatic security updates, fail2ban, and SSH by key only. The SSH change undoes itself after 10 minutes unless you confirm that you can still log in.
 - Delete an app, a database or a whole project from its "…" menu, with or without its data. Data that you keep stays listed until you delete it. Only admins and the owners of a project can do this.
 - Beta versions, if you turn them on under Upgrades.

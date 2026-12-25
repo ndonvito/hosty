@@ -43,6 +43,16 @@
   load();
   whenSignedOut(() => (shared.user = null));
 
+  // Signing in happens at /_login, and leads back to where one was.
+  let back = '/';
+  $effect.pre(() => {
+    if (!ready || shared.path.startsWith('/invite')) return;
+    if (!shared.user && shared.path !== '/_login') {
+      back = shared.path;
+      history.replaceState(null, '', (shared.path = '/_login'));
+    } else if (shared.user && shared.path === '/_login') history.replaceState(null, '', (shared.path = back));
+  });
+
   // Going somewhere refreshes the projects in the sidebar. Pages report failures themselves.
   $effect(() => {
     void shared.path;
