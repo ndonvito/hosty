@@ -39,6 +39,7 @@
     denied: 'Not allowed to do this',
     forged: 'Change requested by another website or program',
     hook_failed: 'Webhook with a wrong signature',
+    hook_lost: 'Webhook sent to an address that does not exist here',
     probe: 'Looked for weak spots',
     blocked: 'Blocked',
     banned: 'Banned',

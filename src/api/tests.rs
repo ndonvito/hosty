@@ -1549,6 +1549,22 @@ async fn the_security_log_shows_who_comes_and_who_is_refused() {
 }
 
 #[tokio::test]
+async fn webhooks_for_another_program_are_not_called_forged() {
+    let s = Server::new().await;
+    for (ip, extra) in [("7.7.7.1", None), ("7.7.7.2", Some("cookie")), ("7.7.7.3", Some("origin")), ("7.7.7.4", Some("sec-fetch-site"))] {
+        let mut req = axum::http::Request::post("/api/v1/webhooks/github").header("x-github-event", "push");
+        if let Some(k) = extra {
+            req = req.header(k, "x");
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        req.extensions_mut().insert(Visitor { ip: ip.parse().unwrap(), direct: true });
+        assert_eq!(tower::ServiceExt::oneshot(s.ctx.router.get().unwrap().clone(), req).await.unwrap().status(), 403);
+        let kind = if extra.is_none() { "hook_lost" } else { "forged" };
+        assert_eq!(kinds(&s, &format!("?ip={ip}")).await, [(kind.into(), ip.into(), 1)]);
+    }
+}
+
+#[tokio::test]
 async fn many_guesses_at_once_do_not_slip_through() {
     let s = Server::new().await;
     let all = futures_util::future::join_all((0..20).map(|_| from(&s, "7.7.7.7", "", "POST", "/api/login", "", json!({"email": "me@example.com", "password": "wrong"})))).await;

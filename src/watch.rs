@@ -63,6 +63,7 @@ kinds! {
     DENIED "denied" "warn" "refused";
     FORGED "forged" "warn" "refused";
     HOOK_FAILED "hook_failed" "warn" "refused";
+    HOOK_LOST "hook_lost" "info" "refused";
     PROBE "probe" "warn" "refused";
     BLOCKED "blocked" "info" "refused";
     BANNED "banned" "warn" "refused";
@@ -487,7 +488,7 @@ pub async fn summary(ctx: &Ctx) -> Result<Value> {
             Ok(json!({
                 "visitors": sum("count(DISTINCT net)", "kind='visit'")?,
                 "failed": sum("sum(count)", "kind IN ('login_failed','code_failed','throttled','password_failed','setup_failed','invite_failed')")?,
-                "refused": sum("sum(count)", "kind IN ('token_failed','no_session','denied','forged','hook_failed','probe','blocked')")?,
+                "refused": sum("sum(count)", "kind IN ('token_failed','no_session','denied','forged','hook_failed','hook_lost','probe','blocked')")?,
                 "ssh_failed": sum("sum(count)", "kind='ssh_failed'")?,
                 "bad": bad, "top": top, "keep_days": KEEP_DAYS,
             }))

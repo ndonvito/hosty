@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "hosty"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "arc-swap",

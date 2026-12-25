@@ -227,6 +227,13 @@ async fn guard(ctx: &Ctx, v: &Visitor, from: &auth::Place, method: &Method, path
     }
 }
 
+/// A webhook meant for another program, such as one that had this address before.
+/// Anything from a browser or with a session may be a real attempt at a change.
+fn is_lost_hook(path: &str, h: &HeaderMap) -> bool {
+    let sender = ["x-github-event", "x-gitlab-event", "x-gitea-event"].iter().any(|k| h.contains_key(*k));
+    (sender || path.to_ascii_lowercase().contains("webhook")) && !["cookie", "origin", "sec-fetch-site"].iter().any(|k| h.contains_key(*k))
+}
+
 /// Refuses changes requested by other websites, notes who comes and who is
 /// refused, and adds security headers.
 async fn protect(State(ctx): Cx, req: Request, next: Next) -> Response {
@@ -247,7 +254,8 @@ async fn protect(State(ctx): Cx, req: Request, next: Next) -> Response {
     // Browsers only send a custom header to other sites after asking, and we
     // never give permission.
     if early.is_none() && !safe && !path.starts_with("/api/hooks/") && path != "/mcp" && !req.headers().contains_key("x-hosty") {
-        ctx.watch.count(&watch::FORGED, &from, "", &format!("{method} {path}"));
+        let kind = if is_lost_hook(&path, req.headers()) { &watch::HOOK_LOST } else { &watch::FORGED };
+        ctx.watch.count(kind, &from, "", &format!("{method} {path}"));
         early = Some(ApiError(StatusCode::FORBIDDEN, "missing x-hosty header".into()).into_response());
     }
     let mut r = match early {
